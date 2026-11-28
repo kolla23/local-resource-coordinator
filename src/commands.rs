@@ -22,6 +22,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-27: find_id_on_disk tells a full id with no folder from a value that the disk cannot judge; a wait keeps such a value for the time it gives a new coordinator, then ends with a fault, and fairq logs gives a fault at once, never "no such job" (issue #264).
 // Modified by the local-resource-coordinator fork, 2026-11-28: fairq pause queue says on stderr why it did not read the number of jobs after the pause, and keeps the code 0 (issue #226).
 // Modified by the local-resource-coordinator fork, 2026-11-28: fairq run passes on what a new coordinator answered in place of what it can do, apart from no answer, and coordinator_capabilities marks such an answer; own_the_job prints the cause of no answer in the form main prints a fault (issue #261).
+// Modified by the local-resource-coordinator fork, 2026-11-28: a wait that lost its coordinator takes one for a coordinator that came back only when it answers the read of the ids, and acts on that answer; beside a coordinator that answers no read it ends as it does with no coordinator (issue #270).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -2258,14 +2259,17 @@ fn wait_one_until(
                 match reconnect(raw_id, deadline) {
                     // A new coordinator answers. Ask it the same question.
                     //
-                    // Sleep first. A coordinator that accepts a connection and
-                    // then fails every request would otherwise make this loop
+                    // Sleep first. A coordinator that reads the ids and then
+                    // fails the wait would otherwise make this loop
                     // spin, and the message above would repeat with it.
                     Reconnect::Ready => {
                         std::thread::sleep(WAIT_SLICE);
                         continue;
                     }
                     Reconnect::Finished(status) => return Ok(WaitOutcome::Finished(status)),
+                    // The search already holds the answer of the coordinator that came back.
+                    Reconnect::NoSuchJob => return Ok(WaitOutcome::NoSuchJob),
+                    Reconnect::Answered(e) => return Err(e),
                     Reconnect::TimedOut => return Ok(WaitOutcome::TimedOut),
                     Reconnect::Interrupted => return Ok(WaitOutcome::Interrupted),
                     // No coordinator came back. The record of the job is the
@@ -2285,6 +2289,10 @@ enum Reconnect {
     Interrupted,
     /// The job stopped while fairq looked for a coordinator.
     Finished(Box<JobStatus>),
+    /// A coordinator answered the read of the ids of the search: it holds no such job (#270).
+    NoSuchJob,
+    /// A coordinator answered that read with a refusal, or with an answer of another kind (#270).
+    Answered(anyhow::Error),
 }
 
 /// Looks for a coordinator that replaced the one that stopped.
@@ -2308,13 +2316,33 @@ fn reconnect(raw_id: &str, deadline: Option<Instant>) -> Reconnect {
                 return Reconnect::Finished(Box::new(status));
             }
         }
-        if Client::connect_existing().is_some() {
-            return Reconnect::Ready;
-        }
+        // Before the question, whose reads can each take 2 s: the limit of the reader, tested
+        // above, then ends a round that the question made long (#270).
         if Instant::now() >= limit {
             return Reconnect::None;
         }
+        if let Some(answer) = a_coordinator_answers(raw_id, deadline) {
+            return answer;
+        }
         std::thread::sleep(WAIT_SLICE);
+    }
+}
+
+/// Asks a coordinator the read of the ids, which the wait asks next, and gives its answer; `None`
+/// when none answers. One that takes the connection and says nothing did not come back (#270).
+fn a_coordinator_answers(raw_id: &str, deadline: Option<Instant>) -> Option<Reconnect> {
+    let mut client = Client::connect_existing()?;
+    client
+        .set_read_timeout(Some(WAIT_SLICE.max(REASON_INTERVAL)))
+        .ok();
+    match resolve_id_for_wait(&mut client, raw_id) {
+        Ok(Some(_)) => Some(Reconnect::Ready),
+        Ok(None) => Some(Reconnect::NoSuchJob),
+        // response-fallback: a limit ended the read, so the next round gives the limit
+        Err(_) if deadline.is_some_and(|d| Instant::now() >= d) => None,
+        Err(e) if crate::client::is_an_answer(&e) => Some(Reconnect::Answered(e)),
+        // response-fallback: no answer from the coordinator: the search goes on
+        Err(_) => None,
     }
 }
 
