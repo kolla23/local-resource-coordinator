@@ -29637,7 +29637,10 @@ fn pause_says_why_it_did_not_read_the_number_of_jobs_after_the_pause() {
 #[test]
 fn pause_still_names_a_job_that_operates() {
     let h = Harness::new("pauseone", "[budget]\ncpu = \"1\"\n");
-    let id = h.submit(&["submit", "--", TESTJOB, "sleep", "30"]);
+    // A small memory claim, so the memory of the machine never keeps the job waiting.
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", TESTJOB, "sleep", "30",
+    ]);
     h.until("the job operates", Duration::from_secs(30), || {
         h.state_of(&id) == "running"
     });
