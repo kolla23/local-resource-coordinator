@@ -57,6 +57,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-27: tests that a wait keeps a name that no coordinator read, and ends with a fault and never "no such job" when none reads it, and that fairq logs gives a fault for it (issue #264).
 // Modified by the local-resource-coordinator fork, 2026-11-28: tests that fairq pause queue says on stderr why it did not read the number of jobs after the pause, and keeps the receipt and the code 0 (issue #226).
 // Modified by the local-resource-coordinator fork, 2026-11-28: a test that fairq run passes on what a new coordinator answered in place of what it can do, apart from no answer, and prints the whole fault of an answer that it cannot read, to the capability question and to own_job; the test coordinator can stop and start again under fairq run (issue #261).
+// Modified by the local-resource-coordinator fork, 2026-11-28: tests that fairq wait beside a coordinator that answers no read of the ids ends with the fault of a name that nobody read, says the loss one time, and keeps the limit, a record, and the one answer of a coordinator that came back (issue #270).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -26149,8 +26150,11 @@ enum Fault {
     /// the coordinator of the test, gets its answer.
     CloseOutside(Duration, Duration),
     /// `Close` for the first so many requests that meet the fault, on any connection, and an
-    /// answer for each later one.
+    /// answer for each later one; a `wait` gets none and is held.
     CloseFirst(usize),
+    /// One entry for each request that meets the fault, in turn, on any connection: its fault, or
+    /// `None` for an answer. The last entry stays for each later request.
+    InTurn(&'static [Option<Fault>]),
 }
 
 /// A coordinator of the test that records each request, and that answers like
@@ -26281,7 +26285,15 @@ impl ARecordingCoordinator {
                             }
                             _ => false,
                         };
-                        let armed = armed && !open;
+                        let turn = match fault {
+                            Fault::InTurn(turns) if refused.contains(&op.as_str()) => {
+                                let n = met.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                turns[n.min(turns.len() - 1)]
+                            }
+                            other => Some(other),
+                        };
+                        let armed = armed && !open && turn.is_some();
+                        let fault = turn.unwrap_or(fault);
                         seen.lock().unwrap().push(line.clone());
                         let can = |c: &str| capabilities.contains(&c);
                         let info = |pid: i32, version: &str| {
@@ -26292,7 +26304,12 @@ impl ARecordingCoordinator {
                             })
                         };
                         let answer = match op.as_str() {
-                            "wait" if matches!(fault, Fault::BesideAHeldWait) => {
+                            "wait"
+                                if matches!(
+                                    fault,
+                                    Fault::BesideAHeldWait | Fault::CloseFirst(_)
+                                ) =>
+                            {
                                 // Longer than the limit that the row gives the wait.
                                 std::thread::sleep(Duration::from_secs(60));
                                 return;
@@ -26307,9 +26324,10 @@ impl ARecordingCoordinator {
                                     std::thread::sleep(Duration::from_secs(60));
                                     return;
                                 }
-                                Fault::Close | Fault::CloseOutside(..) | Fault::CloseFirst(_) => {
-                                    return
-                                }
+                                Fault::Close
+                                | Fault::CloseOutside(..)
+                                | Fault::CloseFirst(_)
+                                | Fault::InTurn(_) => return,
                                 Fault::LateRefuse => {
                                     std::thread::sleep(Duration::from_millis(1500));
                                     serde_json::json!({
@@ -28252,6 +28270,239 @@ fn a_wait_ends_with_a_fault_for_a_name_that_stays_unread() {
     );
     let right = id_gone.status.code() == Some(127) && said(&id_gone).ends_with(&no_job);
     check("id-gone", right, &id_gone);
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Beside a coordinator that accepts each connection and answers no read of the ids, `fairq
+/// wait <name>` looks 10 s for one that answers, and ends with the fault of #264 (#270).
+#[test]
+fn a_plain_wait_ends_with_a_fault_beside_a_coordinator_that_answers_no_read() {
+    const EARLIER: &[&str] = &["locks", "retries"];
+    const CAPS: &[&str] = &["resolve", "query"];
+    const IDS: &[&str] = &["resolve"];
+    let stopped =
+        "fairq: the coordinator stopped. The job continues, and this wait continues with it.\n";
+    let words = |value: &str| {
+        format!(
+            "fairq: no coordinator answered in 10 seconds, and only a coordinator can say what \
+             `{value}` names. Each job continues. Run `fairq list`, which starts a coordinator, \
+             and then wait again.\n"
+        )
+    };
+    let both = |value: &str| format!("{stopped}{}", words(value));
+    // The row, what the coordinator can do, the request that gets no answer, the fault, the
+    // command, and all that it says: the line of the loss one time, then the fault.
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        Fault,
+        &'static [&'static str],
+        String,
+    );
+    let close = Fault::Close;
+    let by_name: &[&str] = &["wait", "build", "--timeout", "30s"];
+    let rows: [Row; 6] = [
+        ("resolve", CAPS, IDS, close, by_name, both("build")),
+        (
+            "caps",
+            CAPS,
+            &["capabilities"],
+            close,
+            by_name,
+            both("build"),
+        ),
+        ("list", EARLIER, &["list"], close, by_name, both("build")),
+        (
+            "shortid",
+            CAPS,
+            IDS,
+            close,
+            &["wait", "11111111", "--timeout", "30s"],
+            both("11111111"),
+        ),
+        (
+            "quiet",
+            CAPS,
+            IDS,
+            close,
+            &["wait", "build", "--quiet", "--timeout", "30s"],
+            words("build"),
+        ),
+        // The first read is closed, so the silence begins in the loop.
+        (
+            "silent",
+            CAPS,
+            IDS,
+            Fault::InTurn(&[Some(Fault::Close), Some(Fault::Silent)]),
+            by_name,
+            both("build"),
+        ),
+    ];
+    // The rows run side by side: each takes the 10 s.
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = rows
+            .into_iter()
+            .map(|(row, caps, refused, fault, args, says)| {
+                s.spawn(move || {
+                    let name = format!("unanswered{row}");
+                    let c =
+                        ARecordingCoordinator::refusing_after(&name, caps, refused, None, fault);
+                    let out = c.fairq(args);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let right = out.status.code() == Some(121) && stderr == says;
+                    (!right || !out.stdout.is_empty())
+                        .then(|| format!("{row}: code {:?}, stderr: {stderr:?}", out.status.code()))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is no loss for good keeps its path beside such a coordinator: the limit of the reader,
+/// a record on the disk, and the one answer of a coordinator that came back (#270).
+#[test]
+fn a_plain_wait_goes_on_beside_a_coordinator_that_answers_no_read() {
+    const CAPS: &[&str] = &["resolve", "query"];
+    const IDS: &[&str] = &["resolve"];
+    let build = ARecordingCoordinator::BUILD;
+    let mut wrong = Vec::new();
+    // Each row meets one loss, so the line of the loss comes one time.
+    let mut check = |row: &str, right: bool, c: &ARecordingCoordinator, out: &Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !right || stderr.matches("fairq: the coordinator stopped.").count() != 1 {
+            wrong.push(format!(
+                "{row}: code {:?}, ops {:?}, stdout: {:?}, stderr: {stderr:?}",
+                out.status.code(),
+                c.ops(),
+                String::from_utf8_lossy(&out.stdout)
+            ));
+        }
+    };
+    let last = |out: &Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        stderr.lines().last().unwrap_or("").to_string()
+    };
+
+    let c = ARecordingCoordinator::refusing_after("goeslimit", CAPS, IDS, None, Fault::Close);
+    let out = c.fairq(&["wait", "build", "--timeout", "2s"]);
+    let again = "fairq: attach to it again:  fairq status build --wait --timeout 2s";
+    let right = out.status.code() == Some(124) && last(&out) == again;
+    check("limit-first", right && out.stdout.is_empty(), &c, &out);
+
+    // It closes the read of the ids, the read of the wait and two reads of the search, then it
+    // answers, and it holds the wait.
+    let later = Fault::CloseFirst(4);
+    let c = ARecordingCoordinator::refusing_after("goesback", CAPS, IDS, None, later);
+    let out = c.fairq(&["wait", "build", "--timeout", "5s"]);
+    let held = c.ops().iter().any(|op| op == "wait");
+    let again = "fairq: attach to it again:  fairq status build --wait --timeout 5s";
+    let right = out.status.code() == Some(124) && held && last(&out) == again;
+    check("back", right && out.stdout.is_empty(), &c, &out);
+
+    // Each of these closes the read of the ids and the read of the wait, gives the search one
+    // answer, and closes each later read: the wait must end with that one answer.
+    const CLOSE: Option<Fault> = Some(Fault::Close);
+    let once = Fault::InTurn(&[CLOSE, CLOSE, None, CLOSE]);
+    let c = ARecordingCoordinator::refusing_after("goesno", CAPS, IDS, None, once);
+    let out = c.fairq(&["wait", "nosuch", "--timeout", "20s"]);
+    let no_job = last(&out).starts_with("fairq: there is no job with the id nosuch.");
+    let right = out.status.code() == Some(127) && no_job;
+    check("no-once", right && out.stdout.is_empty(), &c, &out);
+
+    let once = Fault::InTurn(&[CLOSE, CLOSE, Some(Fault::Refuse), CLOSE]);
+    let c = ARecordingCoordinator::refusing_after("goesrefused", CAPS, IDS, None, once);
+    let out = c.fairq(&["wait", "build", "--timeout", "20s"]);
+    let refusal = format!("fairq: {}", ARecordingCoordinator::REFUSAL);
+    let right = out.status.code() == Some(121) && last(&out) == refusal;
+    check("refused-once", right && out.stdout.is_empty(), &c, &out);
+
+    // The search sends the third `resolve` (`asked`), and its refusal comes 1.5 s later, past
+    // the limit of 1.5 s, which began before it: the limit keeps its own end (#214).
+    let late = Fault::InTurn(&[CLOSE, CLOSE, Some(Fault::LateRefuse)]);
+    let c = ARecordingCoordinator::refusing_after("goeslate", CAPS, IDS, None, late);
+    let out = c.fairq(&["wait", "build", "--timeout", "1.5s"]);
+    let unsaid = !String::from_utf8_lossy(&out.stderr).contains(ARecordingCoordinator::REFUSAL);
+    let again = "fairq: attach to it again:  fairq status build --wait --timeout 1.5s";
+    let asked = [
+        "capabilities",
+        "resolve",
+        "pause_state",
+        "capabilities",
+        "resolve",
+        "capabilities",
+        "resolve",
+    ];
+    let sent = c.ops() == asked;
+    let right = out.status.code() == Some(124) && unsaid && sent && last(&out) == again;
+    check("late-refusal", right && out.stdout.is_empty(), &c, &out);
+
+    // The limit of the reader (12 s: the 2 s of the first read and the 10 s of the search) ends
+    // inside a question of the search, which the silence makes 2 s long: the limit keeps its end.
+    let silent = Fault::InTurn(&[CLOSE, Some(Fault::Silent)]);
+    let c = ARecordingCoordinator::refusing_after("goessilent", CAPS, IDS, None, silent);
+    let out = c.fairq(&["wait", "build", "--timeout", "12s"]);
+    let again = "fairq: attach to it again:  fairq status build --wait --timeout 12s";
+    let right = out.status.code() == Some(124) && last(&out) == again;
+    check("silent-limit", right && out.stdout.is_empty(), &c, &out);
+
+    // The record of a job that runs, which completes after so many seconds: in the 10 s of the
+    // search, and after them. `status --wait` meets the closed reads after its own first read.
+    let write = |c: &ARecordingCoordinator, state: &str| {
+        let dir = c.root.join("state/fairq/jobs").join(build);
+        std::fs::create_dir_all(&dir).unwrap();
+        let done = (state == "completed").then_some(3);
+        let record = serde_json::json!({
+            "id": build, "name": "build", "state": state, "submitted_at": 1,
+            "sequence": 1, "started_at": 2, "finished_at": done,
+            "pid": null, "exit_code": done.map(|_| 0), "signal": null,
+            "cpu": 1, "mem": 1048576, "tags": ["build"],
+            "claim_source": "explicit", "cpu_source": "explicit",
+            "mem_source": "explicit", "usage": {"max_rss": 0, "cpu_secs": 0.0},
+            "forced": false, "error": null, "blocked_reason": null,
+        });
+        // In one step, as the supervisor writes it.
+        std::fs::write(dir.join("status.json.new"), record.to_string()).unwrap();
+        std::fs::rename(dir.join("status.json.new"), dir.join("status.json")).unwrap();
+    };
+    let by_id = vec!["wait", build, "--timeout", "30s"];
+    let through_status = vec!["status", "build", "--wait", "--timeout", "30s"];
+    let rows = [
+        ("record/soon", None, by_id.clone(), 3),
+        ("record/late", None, by_id, 12),
+        ("status-wait", Some("resolve"), through_status, 12),
+    ];
+    let outs = std::thread::scope(|s| {
+        let handles = rows.map(|(row, after, args, at)| {
+            s.spawn(move || {
+                let name = format!("goesrecord{at}{}", args[0]);
+                let close = Fault::Close;
+                let c = ARecordingCoordinator::refusing_after(&name, CAPS, IDS, after, close);
+                write(&c, "running");
+                let out = std::thread::scope(|t| {
+                    t.spawn(|| {
+                        std::thread::sleep(Duration::from_secs(at));
+                        write(&c, "completed");
+                    });
+                    c.fairq(&args)
+                });
+                (row, c, out)
+            })
+        });
+        handles.map(|h| h.join().unwrap())
+    });
+    for (row, c, out) in &outs {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // `fairq status` prints the record that the coordinator of the test gives.
+        let result = *row == "status-wait" || stdout.starts_with("11111111: completed");
+        check(row, out.status.code() == Some(0) && result, c, out);
+    }
 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
