@@ -3,6 +3,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-02: fault reports go to this repository's issues; the testimonials and tips links are gone (issue #100).
 // Modified by the local-resource-coordinator fork, 2026-11-03: the default [update] url names this project's releases (issue #113).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-11-29: the row for 124 names the wait for a name that can end with 121 (issue #287).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -160,9 +161,13 @@ Exit codes
       122       your wait stopped, and the job did not. Attach to it again.
       123       the job gave up in the queue. It reached `--max-queue-time`.
       124       fairq stopped waiting, because it reached a time limit.
-                Your wait reached `--timeout`, and the job continues. EVERY
-                command gives this code when the COORDINATOR did not answer
-                inside its limit, `fairq list` and `fairq top --once` included.
+                Your wait reached `--timeout`, and the job continues. A
+                command also gives this code when the COORDINATOR did not
+                answer inside its limit, `fairq list` and `fairq top --once`
+                included. A wait for a NAME, or for a short id that no record
+                on the disk carries, can end with 121 instead: it looks 10
+                seconds for a coordinator that reads the value, because only a
+                coordinator can say what it names. Each job continues.
                 The page of `fairq top` that a person watches keeps drawing and
                 gives 0: a display that drew did its work, and `--once` is a
                 query that an agent reads.
@@ -2279,9 +2284,13 @@ obeys it.
       122       your wait stopped, and the job did not. Attach to it again.
       123       the job gave up in the queue. It reached `--max-queue-time`.
       124       fairq stopped waiting, because it reached a time limit.
-                Your wait reached `--timeout`, and the job continues. EVERY
-                command gives this code when the COORDINATOR did not answer
-                inside its limit, `fairq list` and `fairq top --once` included.
+                Your wait reached `--timeout`, and the job continues. A
+                command also gives this code when the COORDINATOR did not
+                answer inside its limit, `fairq list` and `fairq top --once`
+                included. A wait for a NAME, or for a short id that no record
+                on the disk carries, can end with 121 instead: it looks 10
+                seconds for a coordinator that reads the value, because only a
+                coordinator can say what it names. Each job continues.
                 The page of `fairq top` that a person watches keeps drawing and
                 gives 0: a display that drew did its work, and `--once` is a
                 query that an agent reads.

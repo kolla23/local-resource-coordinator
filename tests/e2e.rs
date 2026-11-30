@@ -58,6 +58,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-28: tests that fairq pause queue says on stderr why it did not read the number of jobs after the pause, and keeps the receipt and the code 0 (issue #226).
 // Modified by the local-resource-coordinator fork, 2026-11-28: a test that fairq run passes on what a new coordinator answered in place of what it can do, apart from no answer, and prints the whole fault of an answer that it cannot read, to the capability question and to own_job; the test coordinator can stop and start again under fairq run (issue #261).
 // Modified by the local-resource-coordinator fork, 2026-11-28: tests that fairq wait beside a coordinator that answers no read of the ids ends with the fault of a name that nobody read, says the loss one time, and keeps the limit, a record, and the one answer of a coordinator that came back (issue #270).
+// Modified by the local-resource-coordinator fork, 2026-11-29: tests that the fault of a name that nobody read gives the remedy that holds beside a coordinator that accepted a connection, and that the row for 124 in the help names that wait (issues #284 and #287).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -5123,6 +5124,35 @@ fn the_first_screen_points_to_the_topic_for_agents() {
         agents.contains("fairq wait"),
         "the topic must give the solution"
     );
+}
+
+/// The row for 124 in both tables names the wait that can end with 121: one for a name, or for a
+/// short id that no record on the disk carries (#264, #270, #287).
+#[test]
+fn the_row_for_124_names_the_wait_that_gives_121() {
+    let h = Harness::with_default_config("help124");
+    let row = "      124       fairq stopped waiting, because it reached a time limit.
+                Your wait reached `--timeout`, and the job continues. A
+                command also gives this code when the COORDINATOR did not
+                answer inside its limit, `fairq list` and `fairq top --once`
+                included. A wait for a NAME, or for a short id that no record
+                on the disk carries, can end with 121 instead: it looks 10
+                seconds for a coordinator that reads the value, because only a
+                coordinator can say what it names. Each job continues.
+                The page of `fairq top` that a person watches keeps drawing and
+                gives 0: a display that drew did its work, and `--once` is a
+                query that an agent reads.
+";
+    for topic in ["agents", "exit-codes"] {
+        let text = h.ok(&["help", topic]);
+        let start = text.find("      124 ").expect("a row for 124");
+        let end = start + text[start..].find("      125 ").expect("a row for 125");
+        assert_eq!(
+            &text[start..end],
+            row,
+            "the row for 124 in `fairq help {topic}`"
+        );
+    }
 }
 
 /// The schemas must be valid JSON, because an agent reads them with a parser.
@@ -28189,6 +28219,11 @@ fn a_wait_ends_with_a_fault_for_a_name_that_stays_unread() {
     let words = "fairq: no coordinator answered in 10 seconds, and only a coordinator can say \
                  what `build` names. Each job continues. Run `fairq list`, which starts a \
                  coordinator, and then wait again.\n";
+    // Beside a coordinator that accepts the connection, `fairq list` starts none (#284).
+    let there = "fairq: no coordinator answered in 10 seconds, and only a coordinator can say \
+                 what `build` names. Each job continues. A coordinator accepted a connection in \
+                 that time and answered no read. Wait by the full id of the job, which its \
+                 record on the disk answers, or wait again once a coordinator answers.\n";
     let stopped =
         "fairq: the coordinator stopped. The job continues, and this wait continues with it.\n";
     let close = Fault::Close;
@@ -28215,9 +28250,26 @@ fn a_wait_ends_with_a_fault_for_a_name_that_stays_unread() {
     // Made after the setup above, so that the setup takes none of its first second.
     let twice = Fault::CloseOutside(Duration::from_secs(1), Duration::from_secs(12));
     let again = ARecordingCoordinator::refusing_after("lostagain", CAPS, &["resolve"], None, twice);
+    // Three that leave: the socket goes once the coordinator met so many requests of one kind,
+    // and from then on nobody listens. The last one answers a read first (#284).
+    const CLOSE: Option<Fault> = Some(Fault::Close);
+    let once = Fault::InTurn(&[CLOSE, CLOSE, None]);
+    let ids: &[&str] = &["resolve"];
+    let left_next = ARecordingCoordinator::refusing_after("leftnext", CAPS, ids, None, close);
+    let left_wait = ARecordingCoordinator::refusing_after("leftwait", CAPS, ids, None, close);
+    let left_back = ARecordingCoordinator::refusing_after("leftback", CAPS, ids, None, once);
+    let leaves = |c: &ARecordingCoordinator, op: &str, count: usize| {
+        let start = Instant::now();
+        while c.ops().iter().filter(|o| *o == op).count() < count {
+            let waited = start.elapsed() < Duration::from_secs(30);
+            assert!(waited, "no {count} of `{op}`: {:?}", c.ops());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::remove_file(c.root.join("state/fairq/run/s")).unwrap();
+    };
     // The rows run side by side: each takes the 10 s, or the 14 s of its limit.
     let limit = Duration::from_secs(60);
-    let [next_close, next_none, wait_none, twice_unread, id_gone] = std::thread::scope(|s| {
+    let outs = std::thread::scope(|s| {
         let rows = [
             s.spawn(|| closing.fairq(&["wait", "--next", "build", "test", "--timeout", "30s"])),
             s.spawn(|| {
@@ -28235,12 +28287,22 @@ fn a_wait_ends_with_a_fault_for_a_name_that_stays_unread() {
             s.spawn(|| plain.fairq_within(&["wait", "build", "--timeout", "30s"], limit)),
             s.spawn(|| again.fairq(&["wait", "--next", "build", "--timeout", "14s"])),
             s.spawn(|| gone.fairq_within(&["wait", id, "--timeout", "30s"], limit)),
+            s.spawn(|| left_next.fairq(&["wait", "--next", "build", "--timeout", "30s"])),
+            s.spawn(|| left_wait.fairq(&["wait", "build", "--timeout", "30s"])),
+            s.spawn(|| left_back.fairq(&["wait", "--next", "build", "--timeout", "30s"])),
         ];
+        // The second read of the ids is the first of the loop, and the third is the first of
+        // the search: the wait then holds a connection that was accepted in its 10 s.
+        s.spawn(|| leaves(&left_next, "resolve", 2));
+        s.spawn(|| leaves(&left_wait, "resolve", 3));
+        s.spawn(|| leaves(&left_back, "status", 1));
         // The folder goes while that wait looks for a coordinator.
         std::thread::sleep(Duration::from_secs(2));
         std::fs::remove_dir_all(&dir).unwrap();
         rows.map(|row| row.join().unwrap())
     });
+    let [next_close, next_none, wait_none, twice_unread, id_gone, next_left, wait_left, back_left] =
+        outs;
 
     let mut wrong = Vec::new();
     let mut check = |row: &str, right: bool, out: &Output| {
@@ -28254,10 +28316,15 @@ fn a_wait_ends_with_a_fault_for_a_name_that_stays_unread() {
     };
     let said = |out: &Output| String::from_utf8_lossy(&out.stderr).to_string();
     let fault = |out: &Output, says: &str| out.status.code() == Some(121) && said(out) == says;
-    check("next/close", fault(&next_close, words), &next_close);
+    check("next/close", fault(&next_close, there), &next_close);
     check("next/none", fault(&next_none, words), &next_none);
     let both = format!("{stopped}{words}");
     check("wait/none", fault(&wait_none, &both), &wait_none);
+    // One connection in the 10 s is enough, and one answer ends that time (#284).
+    check("next/left", fault(&next_left, there), &next_left);
+    let both_there = format!("{stopped}{there}");
+    check("wait/left", fault(&wait_left, &both_there), &wait_left);
+    check("next/back-left", fault(&back_left, words), &back_left);
     // Each time with no answer has its own 10 s: the limit of the reader ends this wait.
     let read = again.ops().iter().any(|op| op == "status");
     let unsaid = !said(&twice_unread).contains("no coordinator answered");
@@ -28286,8 +28353,9 @@ fn a_plain_wait_ends_with_a_fault_beside_a_coordinator_that_answers_no_read() {
     let words = |value: &str| {
         format!(
             "fairq: no coordinator answered in 10 seconds, and only a coordinator can say what \
-             `{value}` names. Each job continues. Run `fairq list`, which starts a coordinator, \
-             and then wait again.\n"
+             `{value}` names. Each job continues. A coordinator accepted a connection in that \
+             time and answered no read. Wait by the full id of the job, which its record on the \
+             disk answers, or wait again once a coordinator answers.\n"
         )
     };
     let both = |value: &str| format!("{stopped}{}", words(value));

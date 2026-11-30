@@ -23,6 +23,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-28: fairq pause queue says on stderr why it did not read the number of jobs after the pause, and keeps the code 0 (issue #226).
 // Modified by the local-resource-coordinator fork, 2026-11-28: fairq run passes on what a new coordinator answered in place of what it can do, apart from no answer, and coordinator_capabilities marks such an answer; own_the_job prints the cause of no answer in the form main prints a fault (issue #261).
 // Modified by the local-resource-coordinator fork, 2026-11-28: a wait that lost its coordinator takes one for a coordinator that came back only when it answers the read of the ids, and acts on that answer; beside a coordinator that answers no read it ends as it does with no coordinator (issue #270).
+// Modified by the local-resource-coordinator fork, 2026-11-29: the fault of a wait for a name that no coordinator read gives a remedy that holds beside a coordinator that accepted a connection in that time (issue #284).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -1795,6 +1796,8 @@ fn wait_for_the_next(
     let mut delay = Duration::from_millis(50);
     // Since when no coordinator read a value that only a coordinator can read (#264).
     let mut unread_since: Option<Instant> = None;
+    // If a coordinator accepted a connection since the last answer: another remedy (#284).
+    let mut there = false;
     // One reporter for each job, in the same way as every other wait. This
     // loop reads the record of each job already, so the reason costs nothing.
     let mut reporters: Vec<ReasonReporter> = ids
@@ -1810,7 +1813,9 @@ fn wait_for_the_next(
             // Ask the coordinator, and read the record when the coordinator
             // does not answer. A coordinator that stops must not make this
             // command say that a job which operates does not exist.
-            let from_coordinator = match Client::connect_existing() {
+            let connection = Client::connect_existing();
+            there |= connection.is_some();
+            let from_coordinator = match connection {
                 Some(mut client) => match resolve_id_for_wait(&mut client, raw) {
                     Ok(Some(id)) => match client.call(&Request::Status { id }) {
                         Ok(Response::Status { status }) => Some(Some(*status)),
@@ -1834,6 +1839,7 @@ fn wait_for_the_next(
             let status = match from_coordinator {
                 Some(answer) => {
                     unread_since = None;
+                    there = false;
                     answer
                 }
                 None => match find_id_on_disk(raw)? {
@@ -1845,7 +1851,7 @@ fn wait_for_the_next(
                         let since = *unread_since.get_or_insert_with(Instant::now);
                         let limit_passed = deadline.is_some_and(|d| Instant::now() >= d);
                         if since.elapsed() >= RECONNECT_LIMIT && !limit_passed {
-                            return Err(no_coordinator_read(raw));
+                            return Err(no_coordinator_read(raw, there));
                         }
                         continue;
                     }
@@ -2163,11 +2169,18 @@ fn read_status_on_disk(raw_id: &str) -> Result<Option<JobStatus>> {
 
 /// The fault of a wait for a value that no coordinator read in `RECONNECT_LIMIT` and that no
 /// record carries. "No such job" would be false: the disk cannot say what a name names (#264).
-fn no_coordinator_read(raw: &str) -> anyhow::Error {
+fn no_coordinator_read(raw: &str, there: bool) -> anyhow::Error {
+    // Beside a coordinator that accepted a connection, `fairq list` starts none (#284).
+    let remedy = if there {
+        "A coordinator accepted a connection in that time and answered no read. Wait by the full \
+         id of the job, which its record on the disk answers, or wait again once a coordinator \
+         answers."
+    } else {
+        "Run `fairq list`, which starts a coordinator, and then wait again."
+    };
     anyhow::anyhow!(
         "no coordinator answered in {} seconds, and only a coordinator can say what `{raw}` \
-         names. Each job continues. Run `fairq list`, which starts a coordinator, and then wait \
-         again.",
+         names. Each job continues. {remedy}",
         RECONNECT_LIMIT.as_secs()
     )
 }
@@ -2274,7 +2287,9 @@ fn wait_one_until(
                     Reconnect::Interrupted => return Ok(WaitOutcome::Interrupted),
                     // No coordinator came back. The record of the job is the
                     // truth, so read it. Nothing about the JOB changed.
-                    Reconnect::None => return wait_on_file(raw_id, deadline, reporter),
+                    Reconnect::None(there) => {
+                        return wait_on_file(raw_id, deadline, reporter, there)
+                    }
                 }
             }
         }
@@ -2284,7 +2299,8 @@ fn wait_one_until(
 /// The result of a search for a coordinator that replaced the earlier one.
 enum Reconnect {
     Ready,
-    None,
+    /// None answered in the limit; `true` when one accepted a connection in it (#284).
+    None(bool),
     TimedOut,
     Interrupted,
     /// The job stopped while fairq looked for a coordinator.
@@ -2302,6 +2318,7 @@ enum Reconnect {
 /// looked for a coordinator first would give that answer ten seconds late.
 fn reconnect(raw_id: &str, deadline: Option<Instant>) -> Reconnect {
     let limit = Instant::now() + RECONNECT_LIMIT;
+    let mut there = false;
     loop {
         if wait_was_interrupted() {
             return Reconnect::Interrupted;
@@ -2319,9 +2336,9 @@ fn reconnect(raw_id: &str, deadline: Option<Instant>) -> Reconnect {
         // Before the question, whose reads can each take 2 s: the limit of the reader, tested
         // above, then ends a round that the question made long (#270).
         if Instant::now() >= limit {
-            return Reconnect::None;
+            return Reconnect::None(there);
         }
-        if let Some(answer) = a_coordinator_answers(raw_id, deadline) {
+        if let Some(answer) = a_coordinator_answers(raw_id, deadline, &mut there) {
             return answer;
         }
         std::thread::sleep(WAIT_SLICE);
@@ -2330,8 +2347,14 @@ fn reconnect(raw_id: &str, deadline: Option<Instant>) -> Reconnect {
 
 /// Asks a coordinator the read of the ids, which the wait asks next, and gives its answer; `None`
 /// when none answers. One that takes the connection and says nothing did not come back (#270).
-fn a_coordinator_answers(raw_id: &str, deadline: Option<Instant>) -> Option<Reconnect> {
+fn a_coordinator_answers(
+    raw_id: &str,
+    deadline: Option<Instant>,
+    there: &mut bool,
+) -> Option<Reconnect> {
     let mut client = Client::connect_existing()?;
+    // A coordinator is there, whatever its reads give: the fault of a name says so (#284).
+    *there = true;
     client
         .set_read_timeout(Some(WAIT_SLICE.max(REASON_INTERVAL)))
         .ok();
@@ -2705,12 +2728,13 @@ fn wait_on_file(
     raw_id: &str,
     deadline: Option<Instant>,
     reporter: &mut ReasonReporter,
+    there: bool,
 ) -> Result<WaitOutcome> {
     let id = match find_id_on_disk(raw_id)? {
         JobOnDisk::Found(id) => id,
         JobOnDisk::NoSuchId => return Ok(WaitOutcome::NoSuchJob),
         // No coordinator came back, and only a coordinator can read a name (#264).
-        JobOnDisk::CannotJudge => return Err(no_coordinator_read(raw_id)),
+        JobOnDisk::CannotJudge => return Err(no_coordinator_read(raw_id, there)),
     };
     let dir = paths::job_dir(&id)?;
     let mut delay = Duration::from_millis(20);
