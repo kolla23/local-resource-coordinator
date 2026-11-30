@@ -5,6 +5,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-11-29: the row for 124 names the wait for a name that can end with 121 (issue #287).
 // Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289).
+// Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -2354,6 +2355,10 @@ Every command that starts a job or gives you the result of a job obeys it:
 `fairq submit`, `fairq pipeline` and `fairq rerun` give 0 when they start the work;
 they do not wait, so 0 is not the result of the job. A fault of those commands
 is 121, and never 1.
+An id file that fairq cannot write after the work started is no such fault: the
+code stays 0, the id is on stdout, and stderr says that the file failed. fairq
+then removes what an earlier run left at that path, also with `--wait` and in
+`fairq run`; when it cannot, stderr says that the file may hold an old id.
 
 Every other command gives 0 for success, 1 for a failure, 2 for a command line
 that fairq cannot read, and 127 for a job that does not exist. `fairq list` never
