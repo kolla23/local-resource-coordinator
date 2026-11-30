@@ -24,6 +24,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-28: fairq run passes on what a new coordinator answered in place of what it can do, apart from no answer, and coordinator_capabilities marks such an answer; own_the_job prints the cause of no answer in the form main prints a fault (issue #261).
 // Modified by the local-resource-coordinator fork, 2026-11-28: a wait that lost its coordinator takes one for a coordinator that came back only when it answers the read of the ids, and acts on that answer; beside a coordinator that answers no read it ends as it does with no coordinator (issue #270).
 // Modified by the local-resource-coordinator fork, 2026-11-29: the fault of a wait for a name that no coordinator read gives a remedy that holds beside a coordinator that accepted a connection in that time (issue #284).
+// Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -238,6 +239,7 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
     spec.needs = resolve_dependencies(&mut client, &deps.needs, "--needs")?;
     spec.after = resolve_dependencies(&mut client, &deps.after, "--after")?;
     require_capabilities(&mut client, &spec)?;
+    let keyed = spec.dedupe_key.is_some();
 
     match client.call(&Request::Submit {
         spec: Box::new(spec),
@@ -286,11 +288,16 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
             } else {
                 println!("{id}");
             }
-            // The id is on stdout already, so a file that fails takes nothing
-            // from the caller. Say the fault, and give the code of the fault:
-            // the caller asked for that file, and a later command reads it.
+            // The job exists, so a file that fails keeps the code 0: a caller
+            // that reads a fault code here can start the work a second time (#292).
             if let Some(path) = &args.id_file {
-                write_id_file(path, &format!("{id}\n"))?;
+                if let Err(fault) = write_id_file(path, &format!("{id}\n")) {
+                    if deduplicated {
+                        say_that_the_id_file_failed_for_existing_work(id, &fault);
+                    } else {
+                        say_that_the_id_file_failed(&format!("the job {id}"), keyed, &fault);
+                    }
+                }
             }
             Ok(0)
         }
@@ -314,13 +321,91 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
 fn say_the_id_and_write_the_file(id: uuid::Uuid, path: Option<&std::path::PathBuf>) {
     eprintln!("fairq: job {id}");
     if let Some(path) = path {
-        if let Err(e) = write_id_file(path, &format!("{id}\n")) {
+        if let Err(fault) = write_id_file(path, &format!("{id}\n")) {
             eprintln!(
-                "fairq: the id file did not reach the disk: {e:#}\n\
+                "fairq: the id file did not reach the disk: {:#}\n\
                  fairq: the job {id} still operates. Keep the id from the line above, or read \
-                 `fairq list --cwd .`"
+                 `fairq list --cwd .`\n\
+                 {}",
+                fault.cause, fault.left
             );
         }
+    }
+}
+
+/// Says that the id file failed for work that the coordinator already took (#292).
+/// The command goes on to its usual end: the id is on stdout, and the work runs.
+fn say_that_the_id_file_failed(what: &str, keyed: bool, fault: &IdFileFault) {
+    // A dedupe key gives a second run this id while the job runs or its window lasts.
+    let again = if keyed {
+        ""
+    } else {
+        " Do not run this command again for the file, because that starts the work a second time."
+    };
+    eprintln!(
+        "fairq: the id file did not reach the disk: {:#}\n\
+         fairq: {what} still operates, and stdout holds the id.{again}\n\
+         {}",
+        fault.cause, fault.left
+    );
+}
+
+/// Says that the id file failed after a dedupe hit: the id names work that may have ended.
+fn say_that_the_id_file_failed_for_existing_work(id: uuid::Uuid, fault: &IdFileFault) {
+    eprintln!(
+        "fairq: the id file did not reach the disk: {:#}\n\
+         fairq: the id {id} names existing work, and stdout holds it. `fairq status {id}` \
+         shows its state.\n\
+         {}",
+        fault.cause, fault.left
+    );
+}
+
+/// An id file that failed: the cause, and the line that says what is at its path now.
+struct IdFileFault {
+    cause: anyhow::Error,
+    left: String,
+}
+
+/// Removes the name at the path of an id file that failed, so no command reads an old id there
+/// (#292). A link's target and a directory stay, as after a good write, which replaces the name.
+fn after_a_failed_id_file(path: &std::path::Path, cause: anyhow::Error) -> IdFileFault {
+    let shown = path.display();
+    // The unlink's own result says whether the name stayed; the look after it sees only a
+    // file that another command put there since.
+    let left = match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => format!(
+            "fairq: could not remove {shown} ({e}). It may hold an old id: do not read an id \
+             from it."
+        ),
+        _ => match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("fairq: no file is left at {shown}, so no command reads an old id from it.")
+            }
+            Ok(_) => format!(
+                "fairq: a file is at {shown} now, which this command did not write. It may hold \
+                 an old id: do not read an id from it."
+            ),
+            Err(e) => format!(
+                "fairq: cannot look at {shown} after the remove ({e}). It may hold an old id: do \
+                 not read an id from it."
+            ),
+        },
+    };
+    IdFileFault { cause, left }
+}
+
+/// Writes the id file of a group, and gives the fault of a file that failed.
+fn write_the_ids_of_a_group(
+    path: Option<&std::path::PathBuf>,
+    group: uuid::Uuid,
+    group_name: &str,
+    jobs: &[(String, uuid::Uuid)],
+) -> Option<IdFileFault> {
+    let path = path?;
+    match pipeline_id_file(path, group, group_name, jobs) {
+        Ok(text) => write_id_file(path, &text).err(),
+        Err(cause) => Some(after_a_failed_id_file(path, cause)),
     }
 }
 
@@ -685,10 +770,8 @@ fn submit_each_line(args: cli::SubmitArgs) -> Result<i32> {
         );
     }
 
-    if let Some(path) = &args.id_file {
-        let text = pipeline_id_file(path, group, &group_name, &submitted)?;
-        write_id_file(path, &text)?;
-    }
+    let file_fault =
+        write_the_ids_of_a_group(args.id_file.as_ref(), group, &group_name, &submitted);
 
     // The detail goes to stderr and the group id goes to stdout alone, so
     // `GROUP=$(fairq submit --each-line ...)` operates.
@@ -706,6 +789,10 @@ fn submit_each_line(args: cli::SubmitArgs) -> Result<i32> {
         crate::job::safe_name(&group_name)
     );
     println!("{group}");
+    // After the list of the ids, so that a long list does not carry the fault away.
+    if let Some(fault) = &file_fault {
+        say_that_the_id_file_failed(&format!("each job of the group {group}"), false, fault);
+    }
     Ok(0)
 }
 
@@ -5769,10 +5856,8 @@ pub fn pipeline(args: cli::PipelineArgs) -> Result<i32> {
         }
     }
 
-    if let Some(path) = &args.id_file {
-        let text = pipeline_id_file(path, group, &group_name, &submitted)?;
-        write_id_file(path, &text)?;
-    }
+    let file_fault =
+        write_the_ids_of_a_group(args.id_file.as_ref(), group, &group_name, &submitted);
 
     if args.json {
         let jobs: Vec<serde_json::Value> = submitted
@@ -5800,6 +5885,10 @@ pub fn pipeline(args: cli::PipelineArgs) -> Result<i32> {
             eprintln!("{}: {id}", crate::job::safe_name(name));
         }
         println!("{group}");
+    }
+    // After the list of the ids, so that a long list does not carry the fault away.
+    if let Some(fault) = &file_fault {
+        say_that_the_id_file_failed(&format!("each job of the group {group}"), false, fault);
     }
     Ok(0)
 }
@@ -5983,15 +6072,16 @@ pub fn complete(args: cli::CompleteArgs) -> Result<i32> {
     Ok(0)
 }
 
-/// Writes the id of a job to a file.
+/// Writes the id of a job to a file. A failed write attempts to remove the name at the path.
 ///
 /// A shell variable does not last between the commands of an agent, and an
 /// agent that loses an id must search for it. A file holds the id.
-fn write_id_file(path: &std::path::Path, text: &str) -> Result<()> {
+fn write_id_file(path: &std::path::Path, text: &str) -> std::result::Result<(), IdFileFault> {
     warn_if_temporary(path);
     // A job id gives no access to anything, so this file uses the usual mode.
     crate::job::write_atomic(path, text.as_bytes(), 0o644)
         .with_context(|| format!("writing the id file {}", path.display()))
+        .map_err(|cause| after_a_failed_id_file(path, cause))
 }
 
 /// Gives a warning for an id file in a directory that does not last.
@@ -6840,7 +6930,9 @@ pub fn rerun(args: cli::RerunArgs) -> Result<i32> {
                 &id.to_string()[..8]
             );
             if let Some(path) = &args.id_file {
-                write_id_file(path, &format!("{new_id}\n"))?;
+                if let Err(fault) = write_id_file(path, &format!("{new_id}\n")) {
+                    say_that_the_id_file_failed(&format!("the job {new_id}"), false, &fault);
+                }
             }
             println!("{new_id}");
             Ok(0)

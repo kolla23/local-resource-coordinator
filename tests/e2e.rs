@@ -60,6 +60,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-28: tests that fairq wait beside a coordinator that answers no read of the ids ends with the fault of a name that nobody read, says the loss one time, and keeps the limit, a record, and the one answer of a coordinator that came back (issue #270).
 // Modified by the local-resource-coordinator fork, 2026-11-29: tests that the fault of a name that nobody read gives the remedy that holds beside a coordinator that accepted a connection, and that the row for 124 in the help names that wait (issues #284 and #287).
 // Modified by the local-resource-coordinator fork, 2026-11-30: tests that the row for 121 in the help and in the three pages does not say that no job ran (issue #289).
+// Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -1914,6 +1915,437 @@ fn an_id_file_that_fails_does_not_lose_the_job() {
     );
     // The job is real, and the id names it.
     assert_eq!(h.status_json(id.trim())["exit_code"], 4);
+}
+
+/// These commands write the id file after the coordinator took the work, so a failed file
+/// must still give the id, say the work runs, and leave no old id to read (#292).
+#[test]
+fn a_failed_id_file_after_an_accepted_job_says_that_the_job_runs() {
+    let h = Harness::with_default_config("idfileaccepted");
+    use std::os::unix::fs::PermissionsExt;
+    // A test that runs as root writes anywhere, so it cannot make this fault.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    // In `locked` nothing can be made or removed. In `open` the name is so long that the
+    // temporary file beside it gets no name: the write fails, and the remove can succeed.
+    let locked = h.root.join("locked");
+    let open = h.root.join("open");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::create_dir_all(&open).unwrap();
+    let long = open.join(format!("{}.id", "n".repeat(247)));
+    let target = h.root.join("the-target-of-the-link.id");
+    let earlier = "an earlier id\n";
+    std::fs::write(locked.join("job.id"), earlier).unwrap();
+    std::fs::write(&target, earlier).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // The place, the id file, what the test puts there before each command, the words about it.
+    let places = [
+        (
+            "a file that stays",
+            locked.join("job.id"),
+            "kept",
+            "may hold an old id",
+        ),
+        (
+            "no earlier file",
+            locked.join("none.id"),
+            "nothing",
+            "no file is left",
+        ),
+        ("a file that goes", long.clone(), "file", "no file is left"),
+        ("a link that goes", long.clone(), "link", "no file is left"),
+    ];
+
+    let counter = h.root.join("ran.txt");
+    let job = format!("echo ran >> {}", counter.display());
+    let ran = || {
+        std::fs::read_to_string(&counter)
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    };
+    // Every job the coordinator took, a queued one included, which the counter cannot see yet.
+    let accepted = || {
+        let text = h.ok(&["list", "--all", "--json"]);
+        serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap_or_default()
+    };
+
+    let inputs = h.root.join("inputs.txt");
+    std::fs::write(&inputs, "alpha\nbeta\n").unwrap();
+    let pipeline = h.root.join("ci.toml");
+    std::fs::write(
+        &pipeline,
+        format!(
+            "[[jobs]]\nname = \"build\"\ncommand = [\"sh\", \"-c\", \"{job}\"]\n\n\
+             [[jobs]]\nname = \"test\"\ncommand = [\"sh\", \"-c\", \"{job}\"]\n"
+        ),
+    )
+    .unwrap();
+    let first = h.submit(&["submit", "--", "sh", "-c", &job]);
+    h.ok(&["wait", &first, "--timeout", "60s"]);
+    assert_eq!(ran(), 1, "the first job must run once");
+    let each_line = format!("{job} # {{}}");
+
+    // Where the command gives the id: alone on stdout, in a JSON field, or on stderr.
+    enum Id {
+        Stdout,
+        Json(&'static str),
+        Stderr,
+    }
+
+    let mut faults = Vec::new();
+    for (place, id_path, before_each, words) in &places {
+        let id_file = id_path.to_str().unwrap();
+        let cases: [(&str, Vec<&str>, usize, Id); 8] = [
+            (
+                "submit",
+                vec!["submit", "--id-file", id_file, "--", "sh", "-c", &job],
+                1,
+                Id::Stdout,
+            ),
+            (
+                "submit --json",
+                vec![
+                    "submit",
+                    "--json",
+                    "--id-file",
+                    id_file,
+                    "--",
+                    "sh",
+                    "-c",
+                    &job,
+                ],
+                1,
+                Id::Json("id"),
+            ),
+            (
+                "submit --each-line",
+                vec![
+                    "submit",
+                    "--each-line",
+                    inputs.to_str().unwrap(),
+                    "--id-file",
+                    id_file,
+                    "--",
+                    "sh",
+                    "-c",
+                    &each_line,
+                ],
+                2,
+                Id::Stdout,
+            ),
+            (
+                "pipeline",
+                vec!["pipeline", pipeline.to_str().unwrap(), "--id-file", id_file],
+                2,
+                Id::Stdout,
+            ),
+            (
+                "pipeline --json",
+                vec![
+                    "pipeline",
+                    pipeline.to_str().unwrap(),
+                    "--json",
+                    "--id-file",
+                    id_file,
+                ],
+                2,
+                Id::Json("group"),
+            ),
+            (
+                "rerun",
+                vec!["rerun", &first, "--id-file", id_file],
+                1,
+                Id::Stdout,
+            ),
+            (
+                "submit --wait",
+                vec![
+                    "submit",
+                    "--wait",
+                    "--id-file",
+                    id_file,
+                    "--",
+                    "sh",
+                    "-c",
+                    &job,
+                ],
+                1,
+                Id::Stderr,
+            ),
+            (
+                "run",
+                vec!["run", "--id-file", id_file, "--", "sh", "-c", &job],
+                1,
+                Id::Stderr,
+            ),
+        ];
+        for (name, args, jobs, id_at) in cases {
+            let name = format!("{name}, {place}");
+            // Each command starts from the same state, whatever the command before it left.
+            if *before_each == "file" {
+                std::fs::remove_file(id_path).ok();
+                std::fs::write(id_path, earlier).unwrap();
+            }
+            if *before_each == "link" {
+                std::fs::remove_file(id_path).ok();
+                std::os::unix::fs::symlink(&target, id_path).unwrap();
+            }
+            let (before, accepted_before) = (ran(), accepted());
+            let out = h.fairq(&args);
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let code = out.status.code();
+            let id = match id_at {
+                Id::Stdout => stdout.trim().to_string(),
+                Id::Json(field) => serde_json::from_str::<serde_json::Value>(&stdout)
+                    .ok()
+                    .and_then(|v| v[field].as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                Id::Stderr => stderr
+                    .lines()
+                    .find_map(|l| l.strip_prefix("fairq: job "))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            };
+            if code != Some(0) {
+                faults.push(format!(
+                    "`{name}` (code {code:?}): the work was accepted, so the code must be 0"
+                ));
+            }
+            // The jobs of this row, from the coordinator's list: the ids the output must give.
+            let known: Vec<serde_json::Value> =
+                accepted_before.iter().map(|j| j["id"].clone()).collect();
+            let took: Vec<serde_json::Value> = accepted()
+                .into_iter()
+                .filter(|j| j["id"].is_string() && !known.contains(&j["id"]))
+                .collect();
+            if took.len() != jobs {
+                faults.push(format!(
+                    "`{name}`: the coordinator took {} jobs, not {jobs}",
+                    took.len()
+                ));
+            }
+            // The whole object, as a good file gives it, with the ids that the coordinator lists.
+            if let Id::Json(field) = id_at {
+                let got: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
+                // A job that the list lacks gives a value that no output equals, never a null.
+                let lacks = || serde_json::Value::from("no such job in the coordinator's list");
+                let listed = |key: &str, value: &serde_json::Value| {
+                    let found = took.iter().find(|j| j[key] == *value);
+                    found.map_or_else(lacks, |j| j["id"].clone())
+                };
+                let stage = |stage_name: &str| {
+                    let id = listed("name", &serde_json::Value::from(stage_name));
+                    serde_json::json!({ "name": stage_name, "id": id })
+                };
+                let want = if field == "id" {
+                    serde_json::json!({ "id": listed("id", &got["id"]), "deduplicated": false })
+                } else {
+                    let group = took.first().map_or_else(lacks, |j| j["group"].clone());
+                    let jobs = [stage("build"), stage("test")];
+                    serde_json::json!({ "group": group, "group_name": "ci", "jobs": jobs })
+                };
+                let a_uuid = |v: &serde_json::Value| {
+                    v.as_str().is_some_and(|s| s.parse::<uuid::Uuid>().is_ok())
+                };
+                let uuids = match field {
+                    "id" => a_uuid(&got["id"]),
+                    _ => [&got["group"], &got["jobs"][0]["id"], &got["jobs"][1]["id"]]
+                        .into_iter()
+                        .all(a_uuid),
+                };
+                if got != want || !uuids {
+                    faults.push(format!(
+                        "`{name}`: the JSON must be what a good file gives\nwant: {want}\n\
+                         stdout: {stdout}"
+                    ));
+                }
+            }
+            // The list of the ids on stderr, and the place of the fault after it.
+            let (mut at, mut listed, mut last) = (0, 0, 0);
+            for line in stderr.lines() {
+                if line
+                    .rsplit_once(": ")
+                    .is_some_and(|(_, id)| id.parse::<uuid::Uuid>().is_ok())
+                {
+                    listed += 1;
+                    last = at;
+                }
+                at += line.len() + 1;
+            }
+            let wants_a_list = jobs == 2 && matches!(id_at, Id::Stdout);
+            if wants_a_list && listed != jobs {
+                faults.push(format!(
+                    "`{name}`: {listed} ids on stderr, not {jobs}\nstderr: {stderr}"
+                ));
+            }
+            let fault_at = stderr.find("did not reach the disk").unwrap_or(0);
+            if listed > 0 && fault_at < last {
+                faults.push(format!(
+                    "`{name}`: the fault must come after the list of the ids\nstderr: {stderr}"
+                ));
+            }
+            let says_the_cause = stderr
+                .lines()
+                .any(|l| l.contains("did not reach the disk") && l.contains("os error"));
+            if !says_the_cause {
+                faults.push(format!(
+                    "`{name}`: the fault must carry the cause from the system\nstderr: {stderr}"
+                ));
+            }
+            // What is at the path now, and what the fault says of it.
+            let there = std::fs::symlink_metadata(id_path).is_ok();
+            let holds = std::fs::read_to_string(id_path).unwrap_or_default();
+            let right_state = match *words {
+                "may hold an old id" => holds == earlier,
+                _ => !there,
+            };
+            if !right_state {
+                faults.push(format!(
+                    "`{name}`: the path must not keep an old id that fairq could remove; \
+                     something is there: {there}, and it holds {holds:?}"
+                ));
+            }
+            if std::fs::read_to_string(&target).unwrap_or_default() != earlier {
+                faults.push(format!("`{name}`: the target of the link was changed"));
+            }
+            let says_the_path = stderr
+                .lines()
+                .any(|l| l.contains(id_file) && l.contains(words));
+            if !says_the_path {
+                faults.push(format!(
+                    "`{name}`: the fault must say of the path: {words}\nstderr: {stderr}"
+                ));
+            }
+            // Only a failed unlink says so; a file that another command put there since does not.
+            let says_not_removed = stderr
+                .lines()
+                .any(|l| l.contains(id_file) && l.contains("could not remove"));
+            if *words == "may hold an old id" && !says_not_removed {
+                faults.push(format!(
+                    "`{name}`: the fault must say that fairq could not remove the path\n\
+                     stderr: {stderr}"
+                ));
+            }
+            // On the line of the fault: the warning for a temporary folder holds the same words.
+            let says_it_runs = !id.is_empty()
+                && stderr
+                    .lines()
+                    .any(|l| l.contains(&id) && l.contains("still operates"));
+            if !(stderr.contains("did not reach the disk") && says_it_runs) {
+                faults.push(format!(
+                    "`{name}` (code {code:?}): the fault must say that the work still operates\n\
+                     stderr: {stderr}"
+                ));
+            }
+            if id.parse::<uuid::Uuid>().is_err() {
+                faults.push(format!(
+                    "`{name}` (code {code:?}): the id must reach the caller although the file \
+                     failed\nstdout: {stdout}"
+                ));
+                // The accepted jobs still run; let them end before the next case counts.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while ran() < before + jobs && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
+            // The id names the coordinator's job, or the group of its jobs.
+            if !took
+                .iter()
+                .any(|j| j["id"] == id.as_str() || j["group"] == id.as_str())
+            {
+                faults.push(format!(
+                    "`{name}`: the id {id} names no job that the coordinator took"
+                ));
+            }
+            for taken in &took {
+                h.ok(&["wait", taken["id"].as_str().unwrap(), "--timeout", "60s"]);
+            }
+            if ran() - before != jobs {
+                faults.push(format!("`{name}`: {} runs, not {jobs}", ran() - before));
+            }
+        }
+    }
+
+    // A new key starts a job, and a second run gets its id while the key holds (src/daemon.rs).
+    let new_key = ["submit", "--dedupe-key", "new", "--dedupe-window", "1h"];
+    let new_file = locked.join("new-key.id");
+    let new_file = new_file.to_str().unwrap();
+    let tail = ["--id-file", new_file, "--", "sh", "-c", &job];
+    let accepted_before = accepted().len();
+    let out = h.fairq(&[&new_key[..], &tail[..]].concat());
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let code = out.status.code();
+    let new_id = stdout.trim().to_string();
+    let took = accepted().len() - accepted_before;
+    if code != Some(0) || new_id.parse::<uuid::Uuid>().is_err() || took != 1 {
+        faults.push(format!(
+            "`submit --dedupe-key` with a new key (code {code:?}): the code must be 0, stdout \
+             a new id, and the coordinator must take 1 job, not {took}\nstdout: {stdout}"
+        ));
+    }
+    let says_it_runs = !new_id.is_empty()
+        && stderr
+            .lines()
+            .any(|l| l.contains(&new_id) && l.contains("still operates"));
+    if !(stderr.contains("did not reach the disk") && says_it_runs) {
+        faults.push(format!(
+            "`submit --dedupe-key` with a new key: the fault must say that the work still \
+             operates\nstderr: {stderr}"
+        ));
+    }
+    if stderr.contains("starts the work a second time") {
+        faults.push(format!(
+            "`submit --dedupe-key` with a new key: the fault must not say that a second run \
+             starts the work\nstderr: {stderr}"
+        ));
+    }
+
+    // A dedupe key gives the id of a job that already ended, so the fault must not say it runs.
+    let dedupe = ["submit", "--dedupe-key", "idfile", "--dedupe-window", "1h"];
+    let known = h.submit(&[&dedupe[..], &["--", "sh", "-c", &job]].concat());
+    h.ok(&["wait", &known, "--timeout", "60s"]);
+    let dedupe_file = locked.join("dedupe.id");
+    let id_file = dedupe_file.to_str().unwrap();
+    let accepted_before = accepted().len();
+    let out = h.fairq(&[&dedupe[..], &["--id-file", id_file, "--", "sh", "-c", &job]].concat());
+    if accepted().len() != accepted_before {
+        faults.push("`submit --dedupe-key`: a dedupe hit must add no job".into());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let code = out.status.code();
+    if code != Some(0) || stdout.trim() != known {
+        faults.push(format!(
+            "`submit --dedupe-key` (code {code:?}): the code must be 0 and stdout the id of \
+             the earlier job {known}\nstdout: {stdout}"
+        ));
+    }
+    let names_it = stderr
+        .lines()
+        .any(|l| l.contains(&known) && l.contains("names existing work"));
+    if !(stderr.contains("did not reach the disk") && names_it) {
+        faults.push(format!(
+            "`submit --dedupe-key`: the fault must say that the id names existing work\n\
+             stderr: {stderr}"
+        ));
+    }
+    let says_it_runs = stderr
+        .lines()
+        .any(|l| l.contains(&known) && l.contains("still operates"));
+    if says_it_runs || stderr.contains("starts the work a second time") {
+        faults.push(format!(
+            "`submit --dedupe-key`: the fault must not say that the work still operates or \
+             starts a second time\nstderr: {stderr}"
+        ));
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
 }
 
 /// `fairq version --check` asks the service that the config file names.
