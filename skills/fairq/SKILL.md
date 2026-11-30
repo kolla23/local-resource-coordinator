@@ -7,6 +7,7 @@ description: Run a long local task (a build, a test suite, a training run, a dat
 <!-- Modified by the local-resource-coordinator fork, 2026-11-03: install by building from the source, in place of upstream's downloads (issue #100). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-03: the build gives the clone address, and says that it needs Rust 1.85 or later (issue #118). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289). -->
 
 # fairq — run long tasks and wait for them correctly
 
@@ -124,7 +125,7 @@ the job. A fault of those commands is 121, and never 1.
 | 98 | **A signal ended the job** — one that fairq did not send, and that was not TERM or KILL. **Read the number in the record before you act**, because two causes give this code and need opposite answers: a fault inside the job, such as SIGSEGV or SIGABRT, means the work must change; a signal from outside, such as `kill -INT`, means somebody stopped you and the same command can run again. TERM and KILL give 125. The process that takes the signal is the command fairq started: `-- sh -c my_binary` gives fairq the shell, and a shell that survives its child exits 139, which fairq reports as 97. |
 | 99 | **The kernel stopped the job for memory.** fairq REPORTS this and acts on it in no way: no new attempt, no changed claim. fairq reads a kill count that covers every program of your user, so it cannot say your job was the victim and cannot say the claim was too small — the machine can be full while your claim is correct. Compare the `usage` field with the claim, and submit again when the memory is free. macOS keeps no such count and gives 125 for the same kill, so never wait for 99 there. |
 | 100 | The job has not stopped, so there is no result. Only `fairq status --quiet` with no wait gives it. |
-| 121 | fairq could not do what you asked. No job ran. |
+| 121 | fairq could not do what you asked. **The code does not say that no job ran**: a job that the command started, or one that it names, can still operate. A wait for a name that no coordinator read ends with this code, and each job continues. Check whether the job still operates before you run the work again. |
 | 122 | Your wait stopped, and **the job continues.** Attach to it again. |
 | 123 | The job gave up in the queue. It reached its `--max-queue-time`. |
 | 124 | Your wait reached its time limit. **The job continues.** |
