@@ -3,6 +3,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-12: subcommand_word reads the arguments as OsString, so one that is not UTF-8 no longer panics (issue #156).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-11-19: code_for_a_fault holds the exit code rule of main, so a command that reports its own fault uses the same rule (issues #213, #218 and #219).
+// Modified by the local-resource-coordinator fork, 2026-11-30: a comment gives the words of 121 as the help has them (issue #289).
 //! fairq — shared admission control for independent local agents.
 //!
 //! fairq is a job queue for long tasks on a local machine. It controls the
@@ -211,8 +212,7 @@ fn speaks_for_a_job(name: &str) -> bool {
     // A word that fairq does not know takes the band as well. `fairq staus $ID
     // --wait` is a command that an agent writes, and the code 2 there says
     // "the job exited 2" when no job ran. The words of 121 — fairq could not do
-    // what you asked, no job ran — describe a name that fairq cannot read
-    // exactly.
+    // what you asked — describe a name that fairq cannot read exactly.
     //
     // An EMPTY word says that the command line held no subcommand at all, such
     // as `fairq --bogus`. That is a fault of the command line and not of a job,

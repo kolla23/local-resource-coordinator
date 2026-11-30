@@ -4,6 +4,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-03: the default [update] url names this project's releases (issue #113).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-11-29: the row for 124 names the wait for a name that can end with 121 (issue #287).
+// Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -157,7 +158,12 @@ Exit codes
       99        THE KERNEL STOPPED THE JOB FOR MEMORY. fairq reports this with no
                 configuration. Give a larger `--mem` and submit the work again.
       100       the job has not stopped, so there is no result.
-      121       fairq could not do what you asked. No job ran.
+      121       fairq could not do what you asked. The code does NOT say that
+                no job ran: a job that the command started, or one that it
+                names, can still operate. A wait for a NAME that no
+                coordinator read ends with this code, and each job continues.
+                Check whether the job still operates
+                before you run the work again.
       122       your wait stopped, and the job did not. Attach to it again.
       123       the job gave up in the queue. It reached `--max-queue-time`.
       124       fairq stopped waiting, because it reached a time limit.
@@ -2280,7 +2286,12 @@ obeys it.
       99        THE KERNEL STOPPED THE JOB FOR MEMORY. fairq reports this with no
                 configuration. See the note below.
       100       the job has not stopped, so there is no result.
-      121       fairq could not do what you asked. No job ran.
+      121       fairq could not do what you asked. The code does NOT say that
+                no job ran: a job that the command started, or one that it
+                names, can still operate. A wait for a NAME that no
+                coordinator read ends with this code, and each job continues.
+                Check whether the job still operates
+                before you run the work again.
       122       your wait stopped, and the job did not. Attach to it again.
       123       the job gave up in the queue. It reached `--max-queue-time`.
       124       fairq stopped waiting, because it reached a time limit.

@@ -59,6 +59,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-28: a test that fairq run passes on what a new coordinator answered in place of what it can do, apart from no answer, and prints the whole fault of an answer that it cannot read, to the capability question and to own_job; the test coordinator can stop and start again under fairq run (issue #261).
 // Modified by the local-resource-coordinator fork, 2026-11-28: tests that fairq wait beside a coordinator that answers no read of the ids ends with the fault of a name that nobody read, says the loss one time, and keeps the limit, a record, and the one answer of a coordinator that came back (issue #270).
 // Modified by the local-resource-coordinator fork, 2026-11-29: tests that the fault of a name that nobody read gives the remedy that holds beside a coordinator that accepted a connection, and that the row for 124 in the help names that wait (issues #284 and #287).
+// Modified by the local-resource-coordinator fork, 2026-11-30: tests that the row for 121 in the help and in the three pages does not say that no job ran (issue #289).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -5153,6 +5154,53 @@ fn the_row_for_124_names_the_wait_that_gives_121() {
             "the row for 124 in `fairq help {topic}`"
         );
     }
+}
+
+/// The row for 121, in both help tables and in the tables of the three pages, does not say that
+/// no job ran: it names the wait for a name, whose jobs continue (#264, #270, #289).
+#[test]
+fn the_row_for_121_does_not_say_that_no_job_ran() {
+    let h = Harness::with_default_config("help121");
+    let row = "      121       fairq could not do what you asked. The code does NOT say that
+                no job ran: a job that the command started, or one that it
+                names, can still operate. A wait for a NAME that no
+                coordinator read ends with this code, and each job continues.
+                Check whether the job still operates
+                before you run the work again.
+";
+    let mut misses = Vec::new();
+    for topic in ["agents", "exit-codes"] {
+        let text = h.ok(&["help", topic]);
+        let start = text.find("      121 ").expect("a row for 121");
+        let end = start + text[start..].find("      122 ").expect("a row for 122");
+        if &text[start..end] != row {
+            misses.push(format!("`fairq help {topic}`:\n{}", &text[start..end]));
+        }
+    }
+
+    let on_a_page = "| 121 | fairq could not do what you asked. **The code does not say that no \
+                     job ran**: a job that the command started, or one that it names, can still \
+                     operate. A wait for a name that no coordinator read ends with this code, and \
+                     each job continues. Check whether the job still operates before you run the \
+                     work again. |";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for page in [
+        "docs/agents.md",
+        "docs/reference.md",
+        "skills/fairq/SKILL.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(page)).unwrap();
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("| 121 |")).collect();
+        if rows != [on_a_page] {
+            misses.push(format!("{page}:\n{}", rows.join("\n")));
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "the row for 121 must not say that no job ran, and it must name the wait whose jobs \
+         continue. These do not:\n{}",
+        misses.join("\n")
+    );
 }
 
 /// The schemas must be valid JSON, because an agent reads them with a parser.
