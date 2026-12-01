@@ -8,6 +8,7 @@ description: Run a long local task (a build, a test suite, a training run, a dat
 <!-- Modified by the local-resource-coordinator fork, 2026-11-03: the build gives the clone address, and says that it needs Rust 1.85 or later (issue #118). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
 
 # fairq — run long tasks and wait for them correctly
 
@@ -116,6 +117,10 @@ it: `fairq submit`, `fairq run`, `fairq pipeline`, `fairq rerun`, `fairq wait` a
 `fairq status --wait/--follow/-q`. `fairq submit`, `fairq pipeline` and `fairq rerun`
 give 0 when they start the work; they do not wait, so 0 is not the result of
 the job. A fault of those commands is 121, and never 1.
+An id file that fairq cannot write after the work started is no such fault: the
+code stays 0, the id is on stdout, and stderr says that the file failed. fairq
+then removes what an earlier run left at that path, also with `--wait` and in
+`fairq run`; when it cannot, stderr says that the file may hold an old id.
 
 | Code | Meaning |
 | --- | --- |

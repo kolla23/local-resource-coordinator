@@ -8,6 +8,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-11-27: a name needs a coordinator, and what a wait and fairq logs do for a name with none (issue #264). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-28: a wait for a name beside a coordinator that closes each read ends as it does with no coordinator, and what a silent one does first (issue #270). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -65,6 +66,10 @@ job obeys it: `fairq submit`, `fairq run`, `fairq pipeline`, `fairq rerun`, `fai
 `fairq submit`, `fairq pipeline` and `fairq rerun` give 0 when they start the work;
 they do not wait, so 0 is not the result of the job. A fault of those commands
 is 121, and never 1.
+An id file that fairq cannot write after the work started is no such fault: the
+code stays 0, the id is on stdout, and stderr says that the file failed. fairq
+then removes what an earlier run left at that path, also with `--wait` and in
+`fairq run`; when it cannot, stderr says that the file may hold an old id.
 
 | Code | Meaning |
 | ---- | ------- |
