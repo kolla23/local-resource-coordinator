@@ -61,6 +61,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-29: tests that the fault of a name that nobody read gives the remedy that holds beside a coordinator that accepted a connection, and that the row for 124 in the help names that wait (issues #284 and #287).
 // Modified by the local-resource-coordinator fork, 2026-11-30: tests that the row for 121 in the help and in the three pages does not say that no job ran (issue #289).
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
+// Modified by the local-resource-coordinator fork, 2026-12-01: tests that fairq pipeline names its group and the stages that the coordinator took when the coordinator leaves or refuses a stage part of the way (issue #295).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -26667,6 +26668,15 @@ enum Fault {
     InTurn(&'static [Option<Fault>]),
 }
 
+/// What the coordinator of the test does with a `submit` that meets no fault.
+#[derive(Clone)]
+enum Takes {
+    /// The answer that each constructor but `taking_work` gives.
+    Nothing,
+    /// `submitted`, with the id of the request, after it removes this directory, if given.
+    Work(Option<PathBuf>),
+}
+
 /// A coordinator of the test that records each request, and that answers like
 /// a version with the capabilities that the test gives.
 ///
@@ -26716,7 +26726,15 @@ impl ARecordingCoordinator {
         after: Option<&'static str>,
         fault: Fault,
     ) -> Self {
-        Self::build(name, capabilities, refused, after, fault, false)
+        Self::build(
+            name,
+            capabilities,
+            refused,
+            after,
+            fault,
+            false,
+            Takes::Nothing,
+        )
     }
 
     /// A coordinator that stops and starts again under `fairq run`: no answer to the first
@@ -26727,7 +26745,28 @@ impl ARecordingCoordinator {
         refused: &'static [&'static str],
         fault: Fault,
     ) -> Self {
-        Self::build(name, capabilities, refused, Some("status"), fault, true)
+        Self::build(
+            name,
+            capabilities,
+            refused,
+            Some("status"),
+            fault,
+            true,
+            Takes::Nothing,
+        )
+    }
+
+    /// A coordinator that takes each `submit` and answers with the id of that request, but
+    /// that meets `refused` with `fault`. Before each answer it removes `gone`, if given.
+    fn taking_work(
+        name: &str,
+        capabilities: &'static [&'static str],
+        refused: &'static [&'static str],
+        fault: Fault,
+        gone: Option<&std::path::Path>,
+    ) -> Self {
+        let takes = Takes::Work(gone.map(PathBuf::from));
+        Self::build(name, capabilities, refused, None, fault, false, takes)
     }
 
     fn build(
@@ -26737,6 +26776,7 @@ impl ARecordingCoordinator {
         after: Option<&'static str>,
         fault: Fault,
         starts_again: bool,
+        takes: Takes,
     ) -> Self {
         use std::io::{BufRead, BufReader, Write};
 
@@ -26776,6 +26816,7 @@ impl ARecordingCoordinator {
                 let jobs = jobs.clone();
                 let finished = finished.clone();
                 let met = met.clone();
+                let takes = takes.clone();
                 std::thread::spawn(move || {
                     let mut writer = stream.try_clone().unwrap();
                     for line in BufReader::new(stream).lines() {
@@ -26863,6 +26904,15 @@ impl ARecordingCoordinator {
                                     "message": "fairq could not read this request",
                                 }),
                             },
+                            "submit" if matches!(takes, Takes::Work(_)) => {
+                                if let Takes::Work(Some(gone)) = &takes {
+                                    std::fs::remove_dir_all(gone).ok();
+                                }
+                                serde_json::json!({
+                                    "result": "submitted", "id": request["spec"]["id"],
+                                    "warning": null, "deduplicated": false,
+                                })
+                            }
                             "submit" if starts_again => serde_json::json!({
                                 "result": "submitted", "id": Self::RUN, "warning": null,
                                 "deduplicated": false,
@@ -30569,5 +30619,359 @@ fn run_passes_on_why_a_new_coordinator_did_not_say_what_it_can_do() {
             ));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `fairq pipeline` beside a coordinator that leaves or refuses after a stage: stderr names the
+/// group and each stage that the coordinator took, before the fault of the command (#295).
+#[test]
+fn a_pipeline_that_loses_the_coordinator_names_its_group() {
+    const CAPS: &[&str] = &["resolve", "query", "dependencies", "groups"];
+    const SUBMIT: &[&str] = &["submit"];
+    const CLOSE: Option<Fault> = Some(Fault::Close);
+    const STAGES: [&str; 3] = ["build", "test", "ship"];
+    let dir = std::env::temp_dir().join(format!("qxplost{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ci.toml");
+    // The stage `test` runs in `sub`, which the coordinator of the row `unsent` removes.
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let text = format!(
+        r#"
+[[jobs]]
+name = "build"
+command = ["true"]
+
+[[jobs]]
+name = "test"
+command = ["true"]
+needs = ["build"]
+cwd = "{}"
+
+[[jobs]]
+name = "ship"
+command = ["true"]
+needs = ["test"]
+"#,
+        sub.display()
+    );
+    std::fs::write(&file, text).unwrap();
+    let lines = dir.join("lines.txt");
+    std::fs::write(&lines, "alpha\nbeta\ngamma\n").unwrap();
+    let earlier = dir.join("earlier.env");
+    let no_file = dir.join("none.env");
+    let (file, lines) = (file.to_string_lossy(), lines.to_string_lossy());
+    let (earlier_arg, no_file_arg) = (earlier.to_string_lossy(), no_file.to_string_lossy());
+
+    // What each `submit` request held: the name, the id and the group of its job.
+    let asked = |c: &ARecordingCoordinator| -> Vec<(String, String, String)> {
+        let requests = c.requests.lock().unwrap();
+        let all = requests.iter().map(|l| serde_json::from_str(l).unwrap());
+        all.filter(|r: &serde_json::Value| r["op"] == "submit")
+            .map(|r| {
+                let of = |key: &str| r["spec"][key].as_str().unwrap_or("none").to_string();
+                (of("name"), of("id"), of("group"))
+            })
+            .collect()
+    };
+    let run = |c: &ARecordingCoordinator, args: &[&str], ceiling: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fairq"));
+        cmd.args(args);
+        isolate(&mut cmd, &c.root, &c.root.join("peers"));
+        if let Some(seconds) = ceiling {
+            cmd.env(fairq_ceiling_variable(), seconds);
+        }
+        cmd.output().expect("fairq did not start")
+    };
+    let is_an_id_line = |line: &str| {
+        let id = line.split_once(": ").map(|(_, id)| id);
+        !line.starts_with("fairq:") && id.is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+    };
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    let mut wrong: Vec<String> = Vec::new();
+
+    // The control: this coordinator takes a whole pipeline, and the command ends as it does
+    // beside a real one.
+    let c = ARecordingCoordinator::taking_work("plwhole", CAPS, &[], Fault::Refuse, None);
+    let out = run(&c, &["pipeline", &file], None);
+    let (stdout, stderr) = (text_of(&out.stdout), text_of(&out.stderr));
+    let took = asked(&c);
+    let names: Vec<&str> = took.iter().map(|(name, _, _)| name.as_str()).collect();
+    let listed = took
+        .iter()
+        .all(|(name, id, _)| stderr.lines().any(|l| l == format!("{name}: {id}")));
+    if out.status.code() != Some(0) || names != STAGES || !listed || stdout.trim() != took[0].2 {
+        wrong.push(format!(
+            "whole: the control must take the three stages and print the group: code {:?}, \
+             requests {took:?}, stdout: {stdout:?}, stderr: {stderr:?}",
+            out.status.code()
+        ));
+    }
+
+    // The row, the answers to the `submit` requests in turn, the options, the ceiling, the code,
+    // the count of stages taken, the first line of the fault, and how the pipeline stopped.
+    const AT_1: &[Option<Fault>] = &[CLOSE];
+    const AT_2: &[Option<Fault>] = &[None, CLOSE];
+    const AT_3: &[Option<Fault>] = &[None, None, CLOSE];
+    const SILENT_AT_2: &[Option<Fault>] = &[None, Some(Fault::Silent)];
+    const ANOTHER_AT_2: &[Option<Fault>] = &[None, Some(Fault::Other)];
+    const REFUSED_AT_1: &[Option<Fault>] = &[Some(Fault::Refuse)];
+    const REFUSED_AT_2: &[Option<Fault>] = &[None, Some(Fault::Refuse)];
+    const TAKEN: &[Option<Fault>] = &[None];
+    const CLOSED: &str = "fairq: the coordinator closed the connection without an answer";
+    const NO_ANSWER: &str = "fairq: the coordinator took the request and gave no answer in";
+    const ANOTHER: &str = "fairq: the coordinator did not give the answer that fairq asked for";
+    const REFUSED: &str = "fairq: the coordinator of the test refuses this request";
+    const GONE: &str = "fairq: the job directory";
+    type Turns = &'static [Option<Fault>];
+    type Options<'a> = &'a [&'a str];
+    type Row<'a> = (
+        &'a str,
+        Turns,
+        Options<'a>,
+        Option<&'a str>,
+        i32,
+        usize,
+        &'a str,
+        &'a str,
+    );
+    let id_file: [&str; 2] = ["--id-file", &earlier_arg];
+    let new_id_file: [&str; 2] = ["--id-file", &no_file_arg];
+    let rows: [Row; 12] = [
+        ("first", AT_1, &[], None, 121, 0, CLOSED, "lost"),
+        ("second", AT_2, &[], None, 121, 1, CLOSED, "lost"),
+        ("third", AT_3, &[], None, 121, 2, CLOSED, "lost"),
+        ("json", AT_2, &["--json"], None, 121, 1, CLOSED, "lost"),
+        ("idfile", AT_2, &id_file, None, 121, 1, CLOSED, "lost"),
+        (
+            "newidfile",
+            AT_2,
+            &new_id_file,
+            None,
+            121,
+            1,
+            CLOSED,
+            "lost",
+        ),
+        ("lastidfile", AT_3, &id_file, None, 121, 2, CLOSED, "lost"),
+        (
+            "silent",
+            SILENT_AT_2,
+            &[],
+            Some("3"),
+            124,
+            1,
+            NO_ANSWER,
+            "lost",
+        ),
+        (
+            "another",
+            ANOTHER_AT_2,
+            &[],
+            None,
+            121,
+            1,
+            ANOTHER,
+            "another",
+        ),
+        (
+            "refusedfirst",
+            REFUSED_AT_1,
+            &id_file,
+            None,
+            121,
+            0,
+            REFUSED,
+            "refused",
+        ),
+        (
+            "refused",
+            REFUSED_AT_2,
+            &id_file,
+            None,
+            121,
+            1,
+            REFUSED,
+            "refused",
+        ),
+        ("unsent", TAKEN, &[], None, 121, 1, GONE, "unsent"),
+    ];
+    for (row, turns, options, ceiling, code, taken, says, how) in rows {
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&earlier, "group=earlier\n").unwrap();
+        std::fs::remove_file(&no_file).ok();
+        let name = format!("pl{row}");
+        let gone = (how == "unsent").then_some(sub.as_path());
+        let c = ARecordingCoordinator::taking_work(&name, CAPS, SUBMIT, Fault::InTurn(turns), gone);
+        let mut args = vec!["pipeline"];
+        args.extend(options);
+        args.push(&file);
+        let out = run(&c, &args, ceiling);
+        let (stdout, stderr) = (text_of(&out.stdout), text_of(&out.stderr));
+        let took = asked(&c);
+        let mut fault = |what: &str| {
+            wrong.push(format!(
+                "{row}: {what}: code {:?}, requests {took:?}, stdout: {stdout:?}, stderr: \
+                 {stderr:?}",
+                out.status.code()
+            ));
+        };
+        // The evidence that the row ran: the coordinator took `taken` stages, the next request
+        // met the fault (in `unsent` none went out), and the command asked for no stage after it.
+        if took.len() != taken + usize::from(how != "unsent") {
+            fault("the command must stop at the stage that it could not submit");
+            continue;
+        }
+        let (stage, group) = (STAGES[taken], took[0].2.as_str());
+        // A refused or unsent stage is not in the queue; with no answer, fairq cannot know.
+        let in_doubt = !matches!(how, "refused" | "unsent");
+        let named = in_doubt || taken > 0;
+        if out.status.code() != Some(code) {
+            fault("the code must be the code of the fault");
+        }
+        if !stdout.is_empty() {
+            fault("stdout must stay empty for a pipeline that stopped");
+        }
+        let head = match how {
+            "lost" => format!("lost the coordinator at the stage `{stage}`"),
+            "another" => format!("gave an answer of another kind for the stage `{stage}`"),
+            "unsent" => format!("stopped before it asked for the stage `{stage}`"),
+            _ => format!("the coordinator refused the stage `{stage}`"),
+        };
+        let said = stderr.lines().position(|l| l.contains(&head));
+        if said.is_none() {
+            fault("stderr must say how the pipeline stopped, and at which stage");
+        }
+        let doubt = format!("`{stage}` may be in the queue");
+        if in_doubt && !stderr.lines().any(|l| l.contains(&doubt)) {
+            fault("stderr must say that the stage with no answer may be in the queue");
+        }
+        if !in_doubt
+            && (stderr.contains("may be in the queue") || stderr.contains("stages before it"))
+        {
+            fault("stderr must not say that a refused or unsent stage may be in the queue");
+        }
+        let ids: Vec<&str> = stderr.lines().filter(|l| is_an_id_line(l)).collect();
+        let want: Vec<String> = took[..taken]
+            .iter()
+            .map(|(name, id, _)| format!("{name}: {id}"))
+            .collect();
+        if ids != want {
+            fault("stderr must list each stage that the coordinator took, and no other");
+        }
+        let names_it = format!("the group of this pipeline is {group}");
+        let list = format!("`fairq list --group {group}`");
+        let kill = format!("`fairq kill {group}`");
+        let remedy = stderr.lines().position(|l| l.contains(&kill));
+        let cause = stderr.lines().position(|l| l.starts_with(says));
+        if named {
+            if !stderr.lines().any(|l| l.contains(&names_it)) {
+                fault("stderr must name the group");
+            }
+            if !stderr.contains(&list) || remedy.is_none() {
+                fault("stderr must give the commands that show and stop the group");
+            }
+        } else if stderr.contains(group) || !stderr.contains("No stage of this pipeline is in") {
+            fault("a pipeline with no stage in the queue must say so and name no group");
+        }
+        // The fault of the command comes after the report, as the last thing on stderr.
+        let in_order = said < cause && (!named || (said < remedy && remedy < cause));
+        if said.is_none() || cause.is_none() || !in_order {
+            fault("the report must come before the fault of the command");
+        }
+        // The id file: none is written, and the file of an earlier run goes where a stage is
+        // in the queue or can be, and the command had its path.
+        let gave = |path: &str| options.contains(&path);
+        let left = |path: &str| {
+            stderr
+                .lines()
+                .any(|l| l.contains(path) && l.contains("no file is left"))
+        };
+        if named && gave(&earlier_arg) {
+            if earlier.exists() {
+                fault("the id file of an earlier run must go");
+            }
+            if !left(&earlier_arg) {
+                fault("stderr must say what is at the path of the id file");
+            }
+        } else if std::fs::read_to_string(&earlier).ok().as_deref() != Some("group=earlier\n") {
+            fault("a file that the command must not remove must stay as it was");
+        }
+        if no_file.exists() {
+            fault("a pipeline that stopped must write no id file");
+        }
+        if named && gave(&no_file_arg) && !left(&no_file_arg) {
+            fault("stderr must say what is at the path of the id file");
+        }
+        let touched = named && (gave(&earlier_arg) || gave(&no_file_arg));
+        if !touched && (stderr.contains("is left at") || stderr.contains("no id file")) {
+            fault("stderr must say nothing of an id file that the command did not touch");
+        }
+        // With only the last answer lost, the coordinator can hold every stage.
+        let unconfirmed =
+            |l: &str| l.contains("did not confirm every stage") && l.contains("no id file");
+        if touched && (!stderr.lines().any(unconfirmed) || stderr.contains("not whole")) {
+            fault("stderr must say that the coordinator did not confirm every stage");
+        }
+    }
+
+    // A stage name with a control character reaches the terminal in its safe form: the
+    // second stage is in the list, and the third is the one with no answer.
+    let escaped = dir.join("esc.toml");
+    let text = r#"
+[[jobs]]
+name = "build"
+command = ["true"]
+
+[[jobs]]
+name = "te\u001b[2Jst"
+command = ["true"]
+
+[[jobs]]
+name = "sh\u001b[2Jip"
+command = ["true"]
+"#;
+    std::fs::write(&escaped, text).unwrap();
+    let c = ARecordingCoordinator::taking_work("plesc", CAPS, SUBMIT, Fault::InTurn(AT_3), None);
+    let out = run(&c, &["pipeline", &escaped.to_string_lossy()], None);
+    let stderr = text_of(&out.stderr);
+    let took = asked(&c);
+    let held = took.len() == 3 && took[1..].iter().all(|(name, _, _)| name.contains("\u{1b}"));
+    let reported = stderr.contains("lost the coordinator at the stage")
+        && stderr.lines().filter(|l| is_an_id_line(l)).count() == 2;
+    if !held || !reported || stderr.contains("\u{1b}") {
+        wrong.push(format!(
+            "escape: the report must hold no control character: requests {took:?}, stderr: \
+             {stderr:?}"
+        ));
+    }
+
+    // The control: `submit --each-line` names its group beside the same coordinator.
+    let c = ARecordingCoordinator::taking_work("pleach", CAPS, SUBMIT, Fault::InTurn(AT_2), None);
+    let out = run(
+        &c,
+        &["submit", "--each-line", &lines, "--", "true", "{}"],
+        None,
+    );
+    let (stdout, stderr) = (text_of(&out.stdout), text_of(&out.stderr));
+    let took = asked(&c);
+    let right = out.status.code() == Some(121)
+        && took.len() == 2
+        && stdout.is_empty()
+        && stderr.contains("lost the coordinator at the job")
+        && stderr.contains(&format!("the group of those jobs is {}", took[0].2))
+        && stderr
+            .lines()
+            .any(|l| l == format!("{}: {}", took[0].0, took[0].1));
+    if !right {
+        wrong.push(format!(
+            "each-line: the fan-out must name its group and its job: code {:?}, requests \
+             {took:?}, stdout: {stdout:?}, stderr: {stderr:?}",
+            out.status.code()
+        ));
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
