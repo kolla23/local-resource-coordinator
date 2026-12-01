@@ -25,6 +25,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-28: a wait that lost its coordinator takes one for a coordinator that came back only when it answers the read of the ids, and acts on that answer; beside a coordinator that answers no read it ends as it does with no coordinator (issue #270).
 // Modified by the local-resource-coordinator fork, 2026-11-29: the fault of a wait for a name that no coordinator read gives a remedy that holds beside a coordinator that accepted a connection in that time (issue #284).
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
+// Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -370,10 +371,17 @@ struct IdFileFault {
 /// Removes the name at the path of an id file that failed, so no command reads an old id there
 /// (#292). A link's target and a directory stay, as after a good write, which replaces the name.
 fn after_a_failed_id_file(path: &std::path::Path, cause: anyhow::Error) -> IdFileFault {
+    let left = what_is_left_at(path);
+    IdFileFault { cause, left }
+}
+
+/// Removes the name at the path of an id file, and gives the line that says what is there
+/// now. A pipeline that stops uses it too (#295).
+fn what_is_left_at(path: &std::path::Path) -> String {
     let shown = path.display();
     // The unlink's own result says whether the name stayed; the look after it sees only a
     // file that another command put there since.
-    let left = match std::fs::remove_file(path) {
+    match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => format!(
             "fairq: could not remove {shown} ({e}). It may hold an old id: do not read an id \
              from it."
@@ -391,8 +399,7 @@ fn after_a_failed_id_file(path: &std::path::Path, cause: anyhow::Error) -> IdFil
                  not read an id from it."
             ),
         },
-    };
-    IdFileFault { cause, left }
+    }
 }
 
 /// Writes the id file of a group, and gives the fault of a file that failed.
@@ -5803,57 +5810,24 @@ pub fn pipeline(args: cli::PipelineArgs) -> Result<i32> {
         &pipeline_stage_needs(&file, &cfg, group, &group_name)?,
     )?;
 
-    // The id of each stage that fairq already submitted, by its name in the file.
-    let mut ids: std::collections::BTreeMap<String, uuid::Uuid> = Default::default();
     let mut submitted: Vec<(String, uuid::Uuid)> = Vec::new();
-
-    for position in order {
-        let stage = &file.jobs[position];
-        let mut spec = crate::pipeline::stage_spec(stage, &cfg, group, &group_name)?;
-
-        // Change each name of this file into the id of the stage that fairq just
-        // made. The order puts every stage after the stages that it waits for,
-        // so each id is ready.
-        for name in &stage.needs {
-            match ids.get(name) {
-                Some(id) => spec.needs.push(*id),
-                None => bail!(
-                    "the stage `{}` waits for `{name}`, which fairq did not submit",
-                    stage.name
-                ),
-            }
-        }
-        for name in &stage.after {
-            match ids.get(name) {
-                Some(id) => spec.after.push(*id),
-                None => bail!(
-                    "the stage `{}` waits for `{name}`, which fairq did not submit",
-                    stage.name
-                ),
-            }
-        }
-
-        let id = spec.id;
-        match client.call(&Request::Submit {
-            spec: Box::new(spec),
-            submitter: crate::sys::submitter_chain(),
-        })? {
-            Response::Submitted {
-                id: given, warning, ..
-            } => {
-                if let Some(text) = warning {
-                    eprintln!("fairq: {}: {text}", stage.name);
-                }
-                ids.insert(stage.name.clone(), given);
-                submitted.push((stage.name.clone(), given));
-            }
-            // response-fallback: report_for_a_job names the error
-            other => {
-                eprintln!("{}", stage_refused_text(&stage.name, group));
-                let _ = id;
-                return report_for_a_job(other);
-            }
-        }
+    if let Err(stop) = submit_the_stages(
+        &mut client,
+        &file,
+        order,
+        &cfg,
+        group,
+        &group_name,
+        &mut submitted,
+    ) {
+        report_a_partial_pipeline(
+            stop.how,
+            &stop.stage,
+            group,
+            &submitted,
+            args.id_file.as_ref(),
+        );
+        return stop.end.and_then(report_for_a_job);
     }
 
     let file_fault =
@@ -5891,6 +5865,73 @@ pub fn pipeline(args: cli::PipelineArgs) -> Result<i32> {
         say_that_the_id_file_failed(&format!("each job of the group {group}"), false, fault);
     }
     Ok(0)
+}
+
+/// A pipeline that stopped at a stage, and the fault or the answer that the command ends with.
+/// No error converts into it, so a `?` on an error in `submit_the_stages` does not compile (#295).
+struct Stop {
+    how: Stopped,
+    stage: String,
+    end: Result<Response>,
+}
+
+/// Submits the stages in their order, and puts each stage that the coordinator took in
+/// `submitted`. A fault from here on can meet a pipeline that the coordinator holds in part.
+fn submit_the_stages(
+    client: &mut Client,
+    file: &crate::pipeline::PipelineFile,
+    order: Vec<usize>,
+    cfg: &Config,
+    group: uuid::Uuid,
+    group_name: &str,
+    submitted: &mut Vec<(String, uuid::Uuid)>,
+) -> Result<(), Box<Stop>> {
+    // The id of each stage that fairq already submitted, by its name in the file.
+    let mut ids: std::collections::BTreeMap<String, uuid::Uuid> = Default::default();
+    for position in order {
+        let stage = &file.jobs[position];
+        let stop = |how: Stopped, end: Result<Response>| {
+            Box::new(Stop {
+                how,
+                stage: stage.name.clone(),
+                end,
+            })
+        };
+        let spec = match stage_request(stage, cfg, group, group_name, &ids) {
+            Ok(spec) => spec,
+            Err(e) => return Err(stop(Stopped::Unsent, Err(e))),
+        };
+
+        let answer = match client.call(&Request::Submit {
+            spec: Box::new(spec),
+            submitter: crate::sys::submitter_chain(),
+        }) {
+            Ok(answer) => answer,
+            Err(e) => return Err(stop(Stopped::Unanswered, Err(e))),
+        };
+        match answer {
+            Response::Submitted {
+                id: given, warning, ..
+            } => {
+                if let Some(text) = warning {
+                    eprintln!("fairq: {}: {text}", stage.name);
+                }
+                ids.insert(stage.name.clone(), given);
+                submitted.push((stage.name.clone(), given));
+            }
+            // response-fallback: report_for_a_job names the error
+            other => {
+                // Only an error says that the coordinator did not take the stage.
+                let how = if matches!(other, Response::Error { .. }) {
+                    Stopped::Refused
+                } else {
+                    Stopped::Misanswered
+                };
+                return Err(stop(how, Ok(other)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes the version of this command, and of the coordinator when one operates.
@@ -7118,16 +7159,139 @@ fn resolve_directory(path: &std::path::Path, option: &str) -> Result<std::path::
         .with_context(|| format!("{option}: the directory {} does not exist", path.display()))
 }
 
-/// Says that the coordinator refused one stage of a pipeline, with the remedy.
-///
-/// The remedy is a command that the reader types, so it must be a command that
-/// fairq accepts. `fairq cancel` takes ids, and a group id gives every stage of the
-/// pipeline. It has no `--group` option.
-fn stage_refused_text(stage: &str, group: uuid::Uuid) -> String {
-    format!(
-        "fairq: the stage `{stage}` was refused. The stages before it are in the queue; \
-         use `fairq cancel {group}` to remove them."
-    )
+/// How a pipeline stopped at a stage, which says what fairq knows about that stage (#295).
+#[derive(Clone, Copy)]
+enum Stopped {
+    /// A fault before the request for the stage went out.
+    Unsent,
+    /// No answer to the request: a closed connection, or a time limit.
+    Unanswered,
+    /// An error from the coordinator.
+    Refused,
+    /// An answer that is neither `submitted` nor an error.
+    Misanswered,
+}
+
+impl Stopped {
+    /// True when fairq does not know whether the coordinator took the stage.
+    fn in_doubt(self) -> bool {
+        matches!(self, Stopped::Unanswered | Stopped::Misanswered)
+    }
+
+    /// True when a stage is in the queue or can be: the report then names the group.
+    fn names_a_group(self, submitted: &[(String, uuid::Uuid)]) -> bool {
+        self.in_doubt() || !submitted.is_empty()
+    }
+}
+
+/// Makes the specification of one stage, with each name that the stage waits for changed
+/// into the id of the stage that fairq submitted.
+fn stage_request(
+    stage: &crate::pipeline::Stage,
+    cfg: &Config,
+    group: uuid::Uuid,
+    group_name: &str,
+    ids: &std::collections::BTreeMap<String, uuid::Uuid>,
+) -> Result<JobSpec> {
+    let mut spec = crate::pipeline::stage_spec(stage, cfg, group, group_name)?;
+
+    // Change each name of this file into the id of the stage that fairq just made. The
+    // order puts every stage after the stages that it waits for, so each id is ready.
+    for name in &stage.needs {
+        match ids.get(name) {
+            Some(id) => spec.needs.push(*id),
+            None => bail!(
+                "the stage `{}` waits for `{name}`, which fairq did not submit",
+                stage.name
+            ),
+        }
+    }
+    for name in &stage.after {
+        match ids.get(name) {
+            Some(id) => spec.after.push(*id),
+            None => bail!(
+                "the stage `{}` waits for `{name}`, which fairq did not submit",
+                stage.name
+            ),
+        }
+    }
+    Ok(spec)
+}
+
+/// Writes the report of a pipeline that stopped. Where a stage is in the queue or can be, it
+/// also removes the id file of an earlier run, so no later command reads an old id from it.
+fn report_a_partial_pipeline(
+    how: Stopped,
+    stage: &str,
+    group: uuid::Uuid,
+    submitted: &[(String, uuid::Uuid)],
+    id_file: Option<&std::path::PathBuf>,
+) {
+    eprint!("{}", partial_pipeline_text(how, stage, group, submitted));
+    if let (true, Some(path)) = (how.names_a_group(submitted), id_file) {
+        eprintln!(
+            "fairq: the coordinator did not confirm every stage, so fairq wrote no id file.\n{}",
+            what_is_left_at(path)
+        );
+    }
+}
+
+/// Says that a pipeline stopped in the middle: its group, each stage that the coordinator
+/// took, and the commands that show and stop them (#295).
+fn partial_pipeline_text(
+    how: Stopped,
+    stage: &str,
+    group: uuid::Uuid,
+    submitted: &[(String, uuid::Uuid)],
+) -> String {
+    let stage = safe_name(stage);
+    let head = match how {
+        Stopped::Unsent => format!("fairq stopped before it asked for the stage `{stage}`"),
+        Stopped::Unanswered => format!("fairq lost the coordinator at the stage `{stage}`"),
+        Stopped::Refused => format!("the coordinator refused the stage `{stage}`"),
+        Stopped::Misanswered => {
+            format!("the coordinator gave an answer of another kind for the stage `{stage}`")
+        }
+    };
+    if !how.names_a_group(submitted) {
+        // Nothing went to the coordinator, or it refused the one stage that did.
+        return match how {
+            Stopped::Refused => format!(
+                "fairq: {head}, the first of this pipeline. No stage of this pipeline is in \
+                 the queue.\n"
+            ),
+            _ => String::new(),
+        };
+    }
+    let are = if submitted.len() == 1 { "is" } else { "are" };
+    let took = count_of(submitted.len(), "stage");
+    // The coordinator writes the record before the answer, so the stage can be there.
+    let doubt = format!("`{stage}` may be in the queue");
+    let unknown = "fairq does not know whether the coordinator took it";
+    let mut text = match (how.in_doubt(), submitted.is_empty()) {
+        (true, true) => {
+            format!("fairq: {head}, the first of this pipeline. {doubt}: {unknown}.\n")
+        }
+        (true, false) => format!(
+            "fairq: {head}. {took} of this pipeline {are} in the queue, and {doubt} too: \
+             {unknown}.\n"
+        ),
+        (false, _) => format!("fairq: {head}. {took} of this pipeline {are} in the queue.\n"),
+    };
+    text.push_str(&format!("fairq: the group of this pipeline is {group}."));
+    text.push_str(if submitted.is_empty() {
+        "\n"
+    } else {
+        " The coordinator took:\n"
+    });
+    for (name, id) in submitted {
+        text.push_str(&format!("{}: {id}\n", safe_name(name)));
+    }
+    text.push_str(&format!(
+        "fairq: Run `fairq list --group {group}` to see what is in the queue, and `fairq kill \
+         {group}` to stop every stage of it.\n"
+    ));
+    text
 }
 
 /// Collects the old records of every directory.
@@ -7831,21 +7995,58 @@ mod tests {
     #[test]
     fn the_remedy_for_a_refused_stage_is_a_command_that_exists() {
         use clap::Parser;
-        let group = uuid::Uuid::new_v4();
-        let text = stage_refused_text("test", group);
-        let remedy = text
-            .split('`')
-            .find(|part| part.starts_with("fairq "))
-            .expect("the text must give a command");
-        assert_eq!(remedy, format!("fairq cancel {group}"));
-        let cli = cli::Cli::try_parse_from(remedy.split_whitespace())
-            .unwrap_or_else(|e| panic!("fairq must accept its own remedy `{remedy}`: {e}"));
-        let Some(cli::Command::Cancel(args)) = cli.command else {
-            panic!("`{remedy}` must be the command `cancel`");
-        };
-        // The group id must be an ID of the command, and not the value of an
-        // option.
-        assert_eq!(args.ids, vec![group.to_string()]);
+        let (group, id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let taken = [("build".to_string(), id)];
+        for how in [
+            Stopped::Refused,
+            Stopped::Unanswered,
+            Stopped::Misanswered,
+            Stopped::Unsent,
+        ] {
+            let text = partial_pipeline_text(how, "test", group, &taken);
+            let remedies: Vec<&str> = text
+                .split("`")
+                .filter(|part| part.starts_with("fairq "))
+                .collect();
+            assert_eq!(remedies.len(), 2, "{text}");
+            assert_eq!(remedies[0], format!("fairq list --group {group}"));
+            assert_eq!(remedies[1], format!("fairq kill {group}"));
+            for remedy in &remedies {
+                cli::Cli::try_parse_from(remedy.split_whitespace())
+                    .unwrap_or_else(|e| panic!("fairq must accept its own remedy `{remedy}`: {e}"));
+            }
+            let cli = cli::Cli::try_parse_from(remedies[1].split_whitespace()).unwrap();
+            let Some(cli::Command::Kill(args)) = cli.command else {
+                panic!("the second remedy must be the command kill: {text}");
+            };
+            // The group id must be an ID of the command, and not the value of an
+            // option.
+            assert_eq!(args.ids, vec![group.to_string()]);
+        }
+    }
+
+    /// A stage that fairq did not send, or that the coordinator refused, is not in doubt: the
+    /// report does not say that it may be in the queue. No e2e row reaches the unsent one.
+    #[test]
+    fn a_stage_that_fairq_did_not_send_is_not_in_doubt() {
+        let (group, id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let taken = [("build".to_string(), id)];
+        assert_eq!(
+            partial_pipeline_text(Stopped::Unsent, "test", group, &[]),
+            ""
+        );
+        let unsent = partial_pipeline_text(Stopped::Unsent, "test", group, &taken);
+        assert!(
+            unsent.contains("before it asked for the stage `test`. 1 stage of this pipeline is"),
+            "{unsent}"
+        );
+        assert!(unsent.contains(&format!("\nbuild: {id}\n")), "{unsent}");
+        let refused = partial_pipeline_text(Stopped::Refused, "test", group, &taken);
+        let alone = partial_pipeline_text(Stopped::Refused, "test", group, &[]);
+        for text in [&unsent, &refused, &alone] {
+            assert!(!text.contains("may be in the queue"), "{text}");
+        }
+        assert!(!alone.contains(&group.to_string()), "{alone}");
     }
 
     /// The note about a claim goes beside the value that fairq chose.
