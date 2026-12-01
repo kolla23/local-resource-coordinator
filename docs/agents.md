@@ -9,6 +9,7 @@ description: The one page that an agent needs, and the property that makes fairq
 <!-- Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-01: the stages of a pipeline are all in the queue from the first moment when the command gives 0 (issue #295). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -249,9 +250,9 @@ write a shell script that does the waits.** Give fairq the dependency: use
 ci.toml`. A script that does not test the exit code of one wait starts the next
 stage on the files of an earlier run. A shell reads its script part by part
 while it runs, so a change to the file breaks every chain that uses it. fairq has
-neither fault: the stages are all in the queue from the first moment, and a
-stage whose dependency did not succeed becomes `skipped`, with the code 126. Run
-`fairq help pipeline`.
+neither fault: when the command gives 0, the stages are all in the queue from
+the first moment, and a stage whose dependency did not succeed becomes
+`skipped`, with the code 126. Run `fairq help pipeline`.
 
 ## Many jobs at one time
 
