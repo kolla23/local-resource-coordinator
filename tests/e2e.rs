@@ -62,6 +62,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-30: tests that the row for 121 in the help and in the three pages does not say that no job ran (issue #289).
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 // Modified by the local-resource-coordinator fork, 2026-12-01: tests that fairq pipeline names its group and the stages that the coordinator took when the coordinator leaves or refuses a stage part of the way (issue #295).
+// Modified by the local-resource-coordinator fork, 2026-12-02: tests that fairq pipeline writes each name of its file in the safe form (issue #305).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -30973,5 +30974,68 @@ command = ["true"]
     }
 
     std::fs::remove_dir_all(&dir).ok();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `fairq pipeline` writes each name of its file to stderr in the safe form (#305). Each row
+/// gives a name with an ESC character and reads the line that names it: silence passes no row.
+#[test]
+fn a_pipeline_writes_each_name_of_its_file_in_the_safe_form() {
+    let h = Harness::new(
+        "plsafe",
+        "[budget]\ncpu = \"2\"\nmem = \"1GB\"\n\
+         [peers]\nenabled = false\n\
+         [system]\nreserve_mem = \"0\"\nmax_pressure = 100\n\
+         [queue]\noversized = \"queue\"\n",
+    );
+    let write = |name: &str, text: &str| {
+        let path = h.root.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().to_string()
+    };
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    let mut wrong: Vec<String> = Vec::new();
+    let mut check = |row: &str, out: &Output, code: i32, said: &[&str]| {
+        let stderr = text_of(&out.stderr);
+        let right = out.status.code() == Some(code)
+            && said.iter().all(|s| stderr.lines().any(|l| l.contains(s)))
+            && !stderr.contains('\x1b');
+        if !right {
+            wrong.push(format!(
+                "{row}: stderr must hold {said:?} and no control character: code {:?}, \
+                 stderr: {stderr:?}",
+                out.status.code()
+            ));
+        }
+    };
+
+    // A stage that the coordinator takes with a warning: its claim is over the budget, and
+    // this config file keeps such a job in the queue.
+    let file = write(
+        "warning.toml",
+        r#"
+[[jobs]]
+name = "wa\u001b[2Jrn"
+command = ["true"]
+max_queue_time = "3s"
+
+[jobs.resources]
+cpu = 64
+"#,
+    );
+    let out = h.fairq(&["pipeline", &file]);
+    let said = ["fairq: wa_2Jrn: the job claims 64 cores and the budget is 2 cores"];
+    check("warning", &out, 0, &said);
+    let id_line = |l: &str| {
+        l.strip_prefix("wa_2Jrn: ")
+            .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+    };
+
+    if !text_of(&out.stderr).lines().any(id_line) {
+        wrong.push(format!(
+            "warning: the line of the stage must stay: {:?}",
+            text_of(&out.stderr)
+        ));
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
