@@ -1,5 +1,6 @@
 // Modified by the local-resource-coordinator fork, 2026-11-17: the capability free-ids (issue #200).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-02: the refusal of a pipeline names each stage in the safe form (issue #305).
 //! This module tells the CLI what the coordinator can do.
 //!
 //! # The fault that this module removes
@@ -79,6 +80,7 @@
 //! `version::is_development` holds the rule for what a development build is,
 //! and it is the only place that holds it.
 
+use crate::job::safe_name;
 use crate::spec::JobSpec;
 use crate::version::is_development;
 
@@ -392,13 +394,13 @@ pub fn check_pipeline(
     for stage in stages {
         for need in stage.needs.iter().copied().filter(|n| absent(n)) {
             match missing.entry(need).or_insert_with(|| Ok(Vec::new())) {
-                Ok(names) => names.push(stage.stage.clone()),
+                Ok(names) => names.push(safe_name(&stage.stage)),
                 // Every pipeline asks for this one whatever the file holds, so
                 // the name of a stage adds nothing.
                 Err(Source::EveryPipeline) => {}
                 // A stage that names the option is the better answer, because
                 // the reader corrects a line of the file.
-                slot @ Err(Source::Configuration) => *slot = Ok(vec![stage.stage.clone()]),
+                slot @ Err(Source::Configuration) => *slot = Ok(vec![safe_name(&stage.stage)]),
             }
         }
     }

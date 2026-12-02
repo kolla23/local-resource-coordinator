@@ -31028,6 +31028,19 @@ needs = ["sh\u001b[2Jip"]
     );
     check("file", &h.fairq(&["pipeline", &file]), 121, &[WAITS, LIST]);
 
+    // A stage with a value that no job accepts.
+    let file = write(
+        "fault.toml",
+        r#"
+[[jobs]]
+name = "ni\u001b[2Jce"
+command = ["true"]
+nice = 100
+"#,
+    );
+    let said = ["the stage `ni_2Jce` of this pipeline file"];
+    check("fault", &h.fairq(&["pipeline", &file]), 121, &said);
+
     // A stage that the coordinator takes with a warning: its claim is over the budget, and
     // this config file keeps such a job in the queue.
     let file = write(
@@ -31050,11 +31063,35 @@ cpu = 64
             .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
     };
 
+    // A coordinator that cannot obey an option of a stage: the refusal names the stage.
+    const CAPS: &[&str] = &["resolve", "query", "dependencies", "groups"];
+    let c = ARecordingCoordinator::new("plsafecap", CAPS);
+    let file = write(
+        "polite.toml",
+        r#"
+[[jobs]]
+name = "po\u001b[2Jlite"
+command = ["true"]
+nice = 19
+"#,
+    );
+    let refused = c.fairq(&["pipeline", &file]);
+    check(
+        "capability",
+        &refused,
+        121,
+        &["--nice", "the stage `po_2Jlite`"],
+    );
+
     if !text_of(&out.stderr).lines().any(id_line) {
         wrong.push(format!(
             "warning: the line of the stage must stay: {:?}",
             text_of(&out.stderr)
         ));
+    }
+    if c.ops().iter().any(|op| op == "submit") {
+        let ops = c.ops();
+        wrong.push(format!("capability: no stage may reach the queue: {ops:?}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

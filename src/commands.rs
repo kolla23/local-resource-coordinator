@@ -7047,14 +7047,15 @@ fn pipeline_stage_needs(
     let mut from_config: Vec<&'static str> = Vec::new();
 
     for stage in &file.jobs {
+        let shown = safe_name(&stage.name);
         // The specification that this stage becomes. `stage_spec` copies every
         // field of the stage, so the answer covers every option of the file.
         let spec = crate::pipeline::stage_spec(stage, cfg, group, group_name)
-            .with_context(|| format!("the stage `{}` of this pipeline file", stage.name))?;
+            .with_context(|| format!("the stage `{shown}` of this pipeline file"))?;
         let with_defaults = crate::capabilities::required_by(&spec);
 
         let own = crate::pipeline::stage_spec(stage, &bare, group, group_name)
-            .with_context(|| format!("the stage `{}` of this pipeline file", stage.name))?;
+            .with_context(|| format!("the stage `{shown}` of this pipeline file"))?;
         let declared = crate::capabilities::required_by(&own);
 
         for need in &with_defaults {
