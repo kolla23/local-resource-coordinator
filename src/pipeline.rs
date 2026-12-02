@@ -1,4 +1,5 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-02: each fault of a pipeline file names its jobs in the safe form (issue #305).
 //! This module reads a file that describes several jobs, and submits them
 //! together.
 //!
@@ -21,6 +22,7 @@
 //! The stages of one submission also share a group id, so one command can wait
 //! for the whole pipeline, stop it, or delete its records.
 
+use crate::job::safe_name;
 use crate::spec::{JobFile, JobSpec, SubmitOptions};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -111,18 +113,18 @@ impl PipelineFile {
                 bail!(
                     "the job name `{}` has the form of a job id. Use a name that a person \
                      can read, such as `build`.",
-                    stage.name
+                    safe_name(&stage.name)
                 );
             }
             if !seen.insert(stage.name.clone()) {
                 bail!(
                     "two jobs have the name `{}`. Each name in a pipeline must be \
                      different, because the other jobs of the file use it.",
-                    stage.name
+                    safe_name(&stage.name)
                 );
             }
             if stage.command.is_empty() {
-                bail!("the job `{}` has no command", stage.name);
+                bail!("the job `{}` has no command", safe_name(&stage.name));
             }
         }
 
@@ -131,13 +133,14 @@ impl PipelineFile {
             for dep in stage.needs.iter().chain(stage.after.iter()) {
                 if !seen.contains(dep) {
                     bail!(
-                        "the job `{}` waits for `{dep}`, and this file has no job with \
+                        "the job `{}` waits for `{}`, and this file has no job with \
                          that name. A job can wait for the jobs of its own file only.\n\n\
                          The jobs of this file are: {}",
-                        stage.name,
+                        safe_name(&stage.name),
+                        safe_name(dep),
                         self.jobs
                             .iter()
-                            .map(|s| s.name.as_str())
+                            .map(|s| safe_name(&s.name))
                             .collect::<Vec<_>>()
                             .join(", ")
                     );
@@ -185,12 +188,12 @@ impl PipelineFile {
     ) -> Result<()> {
         // 1 means "this stage is on the path now", so a second visit is a circle.
         if state[at] == 1 {
-            let mut names: Vec<&str> = path
+            let mut names: Vec<String> = path
                 .iter()
                 .skip_while(|i| **i != at)
-                .map(|i| self.jobs[*i].name.as_str())
+                .map(|i| safe_name(&self.jobs[*i].name))
                 .collect();
-            names.push(self.jobs[at].name.as_str());
+            names.push(safe_name(&self.jobs[at].name));
             bail!(
                 "the jobs make a circle: {}. A job cannot wait for itself, and no \
                  job of this circle can start.",

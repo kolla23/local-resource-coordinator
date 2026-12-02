@@ -26,6 +26,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-29: the fault of a wait for a name that no coordinator read gives a remedy that holds beside a coordinator that accepted a connection in that time (issue #284).
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 // Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295).
+// Modified by the local-resource-coordinator fork, 2026-12-02: fairq pipeline writes each name of its file in the safe form (issue #305).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -5914,7 +5915,7 @@ fn submit_the_stages(
                 id: given, warning, ..
             } => {
                 if let Some(text) = warning {
-                    eprintln!("fairq: {}: {text}", stage.name);
+                    eprintln!("fairq: {}: {text}", safe_name(&stage.name));
                 }
                 ids.insert(stage.name.clone(), given);
                 submitted.push((stage.name.clone(), given));
@@ -7046,14 +7047,15 @@ fn pipeline_stage_needs(
     let mut from_config: Vec<&'static str> = Vec::new();
 
     for stage in &file.jobs {
+        let shown = safe_name(&stage.name);
         // The specification that this stage becomes. `stage_spec` copies every
         // field of the stage, so the answer covers every option of the file.
         let spec = crate::pipeline::stage_spec(stage, cfg, group, group_name)
-            .with_context(|| format!("the stage `{}` of this pipeline file", stage.name))?;
+            .with_context(|| format!("the stage `{shown}` of this pipeline file"))?;
         let with_defaults = crate::capabilities::required_by(&spec);
 
         let own = crate::pipeline::stage_spec(stage, &bare, group, group_name)
-            .with_context(|| format!("the stage `{}` of this pipeline file", stage.name))?;
+            .with_context(|| format!("the stage `{shown}` of this pipeline file"))?;
         let declared = crate::capabilities::required_by(&own);
 
         for need in &with_defaults {
@@ -7201,8 +7203,9 @@ fn stage_request(
         match ids.get(name) {
             Some(id) => spec.needs.push(*id),
             None => bail!(
-                "the stage `{}` waits for `{name}`, which fairq did not submit",
-                stage.name
+                "the stage `{}` waits for `{}`, which fairq did not submit",
+                safe_name(&stage.name),
+                safe_name(name)
             ),
         }
     }
@@ -7210,8 +7213,9 @@ fn stage_request(
         match ids.get(name) {
             Some(id) => spec.after.push(*id),
             None => bail!(
-                "the stage `{}` waits for `{name}`, which fairq did not submit",
-                stage.name
+                "the stage `{}` waits for `{}`, which fairq did not submit",
+                safe_name(&stage.name),
+                safe_name(name)
             ),
         }
     }
@@ -8847,6 +8851,43 @@ mod tests {
         assert!(
             text.contains("`test`"),
             "the message must name the stage that holds the fault: {text}"
+        );
+    }
+
+    /// The fault for a name with no id shows both names in the safe form (#305). No run of
+    /// the CLI reaches it: the order gives each stage after every stage that it waits for.
+    #[test]
+    fn a_stage_that_waits_for_a_name_with_no_id_shows_both_names_safely() {
+        let waits = vec![String::from("sh\x1b[2Jip")];
+        let mut wrong: Vec<String> = Vec::new();
+        for (row, needs, after) in [
+            ("needs", waits.clone(), Vec::new()),
+            ("after", Vec::new(), waits.clone()),
+        ] {
+            let stage = crate::pipeline::Stage {
+                name: "te\x1b[2Jst".into(),
+                command: vec!["true".into()],
+                needs,
+                after,
+                ..Default::default()
+            };
+            let err = stage_request(
+                &stage,
+                &crate::config::Config::default(),
+                uuid::Uuid::new_v4(),
+                "p",
+                &Default::default(),
+            )
+            .expect_err("a name with no id must stop the stage");
+            let text = format!("{err:#}");
+            let said = "the stage `te_2Jst` waits for `sh_2Jip`, which fairq did not submit";
+            if !text.contains(said) || text.contains('\x1b') {
+                wrong.push(format!("{row}: {text:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the fault must name the stage and the name it waits for, safely: {wrong:?}"
         );
     }
 

@@ -62,6 +62,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-30: tests that the row for 121 in the help and in the three pages does not say that no job ran (issue #289).
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 // Modified by the local-resource-coordinator fork, 2026-12-01: tests that fairq pipeline names its group and the stages that the coordinator took when the coordinator leaves or refuses a stage part of the way (issue #295).
+// Modified by the local-resource-coordinator fork, 2026-12-02: tests that fairq pipeline writes each name of its file in the safe form (issue #305).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -30973,5 +30974,124 @@ command = ["true"]
     }
 
     std::fs::remove_dir_all(&dir).ok();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `fairq pipeline` writes each name of its file to stderr in the safe form (#305). Each row
+/// gives a name with an ESC character and reads the line that names it: silence passes no row.
+#[test]
+fn a_pipeline_writes_each_name_of_its_file_in_the_safe_form() {
+    const WAITS: &str = "the job `te_2Jst` waits for `sh_2Jip`, and this file has no job";
+    const LIST: &str = "The jobs of this file are: bu_2Jild, te_2Jst";
+    let h = Harness::new(
+        "plsafe",
+        "[budget]\ncpu = \"2\"\nmem = \"1GB\"\n\
+         [peers]\nenabled = false\n\
+         [system]\nreserve_mem = \"0\"\nmax_pressure = 100\n\
+         [queue]\noversized = \"queue\"\n",
+    );
+    let write = |name: &str, text: &str| {
+        let path = h.root.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().to_string()
+    };
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    let mut wrong: Vec<String> = Vec::new();
+    let mut check = |row: &str, out: &Output, code: i32, said: &[&str]| {
+        let stderr = text_of(&out.stderr);
+        let right = out.status.code() == Some(code)
+            && said.iter().all(|s| stderr.lines().any(|l| l.contains(s)))
+            && !stderr.contains('\x1b');
+        if !right {
+            wrong.push(format!(
+                "{row}: stderr must hold {said:?} and no control character: code {:?}, \
+                 stderr: {stderr:?}",
+                out.status.code()
+            ));
+        }
+    };
+
+    // A file that names a stage it does not hold: the stage, the name it waits for, and the
+    // list of the stages. No coordinator reads this file.
+    let file = write(
+        "bad.toml",
+        r#"
+[[jobs]]
+name = "bu\u001b[2Jild"
+command = ["true"]
+
+[[jobs]]
+name = "te\u001b[2Jst"
+command = ["true"]
+needs = ["sh\u001b[2Jip"]
+"#,
+    );
+    check("file", &h.fairq(&["pipeline", &file]), 121, &[WAITS, LIST]);
+
+    // A stage with a value that no job accepts.
+    let file = write(
+        "fault.toml",
+        r#"
+[[jobs]]
+name = "ni\u001b[2Jce"
+command = ["true"]
+nice = 100
+"#,
+    );
+    let said = ["the stage `ni_2Jce` of this pipeline file"];
+    check("fault", &h.fairq(&["pipeline", &file]), 121, &said);
+
+    // A stage that the coordinator takes with a warning: its claim is over the budget, and
+    // this config file keeps such a job in the queue.
+    let file = write(
+        "warning.toml",
+        r#"
+[[jobs]]
+name = "wa\u001b[2Jrn"
+command = ["true"]
+max_queue_time = "3s"
+
+[jobs.resources]
+cpu = 64
+"#,
+    );
+    let out = h.fairq(&["pipeline", &file]);
+    let said = ["fairq: wa_2Jrn: the job claims 64 cores and the budget is 2 cores"];
+    check("warning", &out, 0, &said);
+    let id_line = |l: &str| {
+        l.strip_prefix("wa_2Jrn: ")
+            .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+    };
+
+    // A coordinator that cannot obey an option of a stage: the refusal names the stage.
+    const CAPS: &[&str] = &["resolve", "query", "dependencies", "groups"];
+    let c = ARecordingCoordinator::new("plsafecap", CAPS);
+    let file = write(
+        "polite.toml",
+        r#"
+[[jobs]]
+name = "po\u001b[2Jlite"
+command = ["true"]
+nice = 19
+"#,
+    );
+    let refused = c.fairq(&["pipeline", &file]);
+    check(
+        "capability",
+        &refused,
+        121,
+        &["--nice", "the stage `po_2Jlite`"],
+    );
+
+    if !text_of(&out.stderr).lines().any(id_line) {
+        wrong.push(format!(
+            "warning: the line of the stage must stay: {:?}",
+            text_of(&out.stderr)
+        ));
+    }
+    if c.ops().iter().any(|op| op == "submit") {
+        let ops = c.ops();
+        wrong.push(format!("capability: no stage may reach the queue: {ops:?}"));
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
