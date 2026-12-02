@@ -30981,6 +30981,8 @@ command = ["true"]
 /// gives a name with an ESC character and reads the line that names it: silence passes no row.
 #[test]
 fn a_pipeline_writes_each_name_of_its_file_in_the_safe_form() {
+    const WAITS: &str = "the job `te_2Jst` waits for `sh_2Jip`, and this file has no job";
+    const LIST: &str = "The jobs of this file are: bu_2Jild, te_2Jst";
     let h = Harness::new(
         "plsafe",
         "[budget]\ncpu = \"2\"\nmem = \"1GB\"\n\
@@ -31008,6 +31010,23 @@ fn a_pipeline_writes_each_name_of_its_file_in_the_safe_form() {
             ));
         }
     };
+
+    // A file that names a stage it does not hold: the stage, the name it waits for, and the
+    // list of the stages. No coordinator reads this file.
+    let file = write(
+        "bad.toml",
+        r#"
+[[jobs]]
+name = "bu\u001b[2Jild"
+command = ["true"]
+
+[[jobs]]
+name = "te\u001b[2Jst"
+command = ["true"]
+needs = ["sh\u001b[2Jip"]
+"#,
+    );
+    check("file", &h.fairq(&["pipeline", &file]), 121, &[WAITS, LIST]);
 
     // A stage that the coordinator takes with a warning: its claim is over the budget, and
     // this config file keeps such a job in the queue.
