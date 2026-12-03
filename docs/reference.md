@@ -72,6 +72,15 @@ An id file that fairq cannot write after the work started is no such fault: the
 code stays 0, the id is on stdout, and stderr says that the file failed. fairq
 then removes what an earlier run left at that path, also with `--wait` and in
 `fairq run`; when it cannot, stderr says that the file may hold an old id.
+A submit that gets no answer, or an answer of another kind, is such a fault,
+also in `fairq run` and with `--wait` (124 when a time limit ended the wait).
+Its job can be in the queue all the same. In `fairq submit` without
+`--each-line`, `fairq run` and `fairq rerun`, stderr then names that job by its
+id before the fault, with `fairq status`, `fairq cancel` and `fairq kill` for
+it, and fairq removes the id file of an earlier run; a request that did not go
+out, and a job that the coordinator refused, leave no job and keep that file.
+For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
+`fairq help each-line`.
 
 | Code | Meaning |
 | ---- | ------- |

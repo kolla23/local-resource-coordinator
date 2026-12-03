@@ -10,6 +10,7 @@ description: The one page that an agent needs, and the property that makes fairq
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-01: the stages of a pipeline are all in the queue from the first moment when the command gives 0 (issue #295). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run (issue #303). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -126,6 +127,15 @@ An id file that fairq cannot write after the work started is no such fault: the
 code stays 0, the id is on stdout, and stderr says that the file failed. fairq
 then removes what an earlier run left at that path, also with `--wait` and in
 `fairq run`; when it cannot, stderr says that the file may hold an old id.
+A submit that gets no answer, or an answer of another kind, is such a fault,
+also in `fairq run` and with `--wait` (124 when a time limit ended the wait).
+Its job can be in the queue all the same. In `fairq submit` without
+`--each-line`, `fairq run` and `fairq rerun`, stderr then names that job by its
+id before the fault, with `fairq status`, `fairq cancel` and `fairq kill` for
+it, and fairq removes the id file of an earlier run; a request that did not go
+out, and a job that the coordinator refused, leave no job and keep that file.
+For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
+`fairq help each-line`.
 
 | Code | Meaning |
 | --- | --- |

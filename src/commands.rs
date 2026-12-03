@@ -243,16 +243,18 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
     spec.after = resolve_dependencies(&mut client, &deps.after, "--after")?;
     require_capabilities(&mut client, &spec)?;
     let keyed = spec.dedupe_key.is_some();
+    let asked = spec.id;
 
-    match client.call(&Request::Submit {
+    let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
         submitter: crate::sys::submitter_chain(),
-    })? {
-        Response::Submitted {
+    });
+    match answer {
+        Ok(Response::Submitted {
             id,
             warning,
             deduplicated,
-        } => {
+        }) => {
             // The warning goes to stderr. The id stays alone on stdout, so the
             // command `ID=$(fairq submit ...)` continues to operate.
             //
@@ -304,8 +306,8 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
             }
             Ok(0)
         }
-        // response-fallback: report_for_a_job names the error
-        other => report_for_a_job(other),
+        // response-fallback: end_without_a_job reads the fault, and report_for_a_job the error
+        other => end_without_a_job(other, asked, keyed, args.id_file.as_ref()),
     }
 }
 
@@ -6391,22 +6393,24 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
         );
     }
 
-    let (id, deduplicated) = match client.call(&Request::Submit {
+    let (asked, keyed) = (spec.id, spec.dedupe_key.is_some());
+    let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
         submitter: crate::sys::submitter_chain(),
-    })? {
-        Response::Submitted {
+    });
+    let (id, deduplicated) = match answer {
+        Ok(Response::Submitted {
             id,
             warning,
             deduplicated,
-        } => {
+        }) => {
             if let Some(text) = warning {
                 eprintln!("fairq: {text}");
             }
             (id, deduplicated)
         }
-        // response-fallback: report_for_a_job names the error
-        other => return report_for_a_job(other),
+        // response-fallback: end_without_a_job reads the fault, and report_for_a_job the error
+        other => return end_without_a_job(other, asked, keyed, args.submit.id_file.as_ref()),
     };
 
     // ALWAYS SAY THE ID. This command writes the output of the job on stdout,
@@ -6945,15 +6949,17 @@ pub fn rerun(args: cli::RerunArgs) -> Result<i32> {
     // that this command does not ask.
     require_capabilities(&mut client, &spec)?;
 
-    match client.call(&Request::Submit {
+    let asked = spec.id;
+    let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
         submitter: crate::sys::submitter_chain(),
-    })? {
-        Response::Submitted {
+    });
+    match answer {
+        Ok(Response::Submitted {
             id: new_id,
             warning,
             ..
-        } => {
+        }) => {
             if let Some(text) = warning {
                 eprintln!("fairq: {text}");
             }
@@ -6969,8 +6975,8 @@ pub fn rerun(args: cli::RerunArgs) -> Result<i32> {
             println!("{new_id}");
             Ok(0)
         }
-        // response-fallback: report_for_a_job names the error
-        other => report_for_a_job(other),
+        // response-fallback: end_without_a_job reads the fault, and report_for_a_job the error
+        other => end_without_a_job(other, asked, false, args.id_file.as_ref()),
     }
 }
 
@@ -7297,6 +7303,49 @@ fn partial_pipeline_text(
         "fairq: Run `fairq list --group {group}` to see what is in the queue, and `fairq kill \
          {group}` to stop every stage of it.\n"
     ));
+    text
+}
+
+/// Ends a command whose submit of one job gave no `submitted`. Where the job can be in the queue,
+/// it first says so with the id of the request, and removes the id file of an earlier run (#303).
+fn end_without_a_job(
+    end: Result<Response>,
+    id: uuid::Uuid,
+    keyed: bool,
+    id_file: Option<&std::path::PathBuf>,
+) -> Result<i32> {
+    let how = Stopped::of(&end);
+    if how.in_doubt() {
+        eprint!("{}", a_job_in_doubt_text(how, id, keyed));
+        if let Some(path) = id_file {
+            eprintln!(
+                "fairq: the coordinator did not confirm the job, so fairq wrote no id file.\n{}",
+                what_is_left_at(path)
+            );
+        }
+    }
+    end.and_then(report_for_a_job)
+}
+
+/// Says that one job can be in the queue, and gives the commands that show and stop it.
+fn a_job_in_doubt_text(how: Stopped, id: uuid::Uuid, keyed: bool) -> String {
+    let head = match how {
+        Stopped::Misanswered => "the coordinator gave an answer of another kind",
+        _ => "fairq has no answer",
+    };
+    // The coordinator writes the record before the answer, so the job can be there.
+    let mut text = format!(
+        "fairq: {head} for the job {id}, so that job may be in the queue: fairq does not know \
+         whether the coordinator took it.\n\
+         fairq: this command ends here and does not stop that job. Run `fairq status {id}` to \
+         see whether it is there, and `fairq cancel {id}` or `fairq kill {id}` to stop it.\n"
+    );
+    if keyed {
+        text.push_str(
+            "fairq: with a dedupe key, the answer can also name the job that holds the key, \
+             under another id: `fairq list` shows it.\n",
+        );
+    }
     text
 }
 
