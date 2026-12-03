@@ -27,6 +27,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 // Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295).
 // Modified by the local-resource-coordinator fork, 2026-12-02: fairq pipeline writes each name of its file in the safe form (issue #305).
+// Modified by the local-resource-coordinator fork, 2026-12-03: fairq submit, run, rerun and submit --each-line name the job that may be in the queue after a lost answer and remove the id file of an earlier run, and no command says so of a request that did not go out (issues #302, #303 and #309).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -5903,33 +5904,22 @@ fn submit_the_stages(
             Err(e) => return Err(stop(Stopped::Unsent, Err(e))),
         };
 
-        let answer = match client.call(&Request::Submit {
+        let answer = client.call(&Request::Submit {
             spec: Box::new(spec),
             submitter: crate::sys::submitter_chain(),
-        }) {
-            Ok(answer) => answer,
-            Err(e) => return Err(stop(Stopped::Unanswered, Err(e))),
-        };
+        });
         match answer {
-            Response::Submitted {
+            Ok(Response::Submitted {
                 id: given, warning, ..
-            } => {
+            }) => {
                 if let Some(text) = warning {
                     eprintln!("fairq: {}: {text}", safe_name(&stage.name));
                 }
                 ids.insert(stage.name.clone(), given);
                 submitted.push((stage.name.clone(), given));
             }
-            // response-fallback: report_for_a_job names the error
-            other => {
-                // Only an error says that the coordinator did not take the stage.
-                let how = if matches!(other, Response::Error { .. }) {
-                    Stopped::Refused
-                } else {
-                    Stopped::Misanswered
-                };
-                return Err(stop(how, Ok(other)));
-            }
+            // response-fallback: Stopped::of reads the fault, and report_for_a_job names the error
+            other => return Err(stop(Stopped::of(&other), other)),
         }
     }
     Ok(())
@@ -7161,7 +7151,7 @@ fn resolve_directory(path: &std::path::Path, option: &str) -> Result<std::path::
         .with_context(|| format!("{option}: the directory {} does not exist", path.display()))
 }
 
-/// How a pipeline stopped at a stage, which says what fairq knows about that stage (#295).
+/// How a submit stopped, which says what fairq knows about its job (#295).
 #[derive(Clone, Copy)]
 enum Stopped {
     /// A fault before the request for the stage went out.
@@ -7175,6 +7165,18 @@ enum Stopped {
 }
 
 impl Stopped {
+    /// How a submit stopped that ended with this fault, or with this answer that is no
+    /// `submitted`. A request that did not go out is not in doubt (#309).
+    fn of(end: &Result<Response>) -> Stopped {
+        match end {
+            Err(e) if crate::client::was_not_sent(e) => Stopped::Unsent,
+            Err(_) => Stopped::Unanswered,
+            // Only an error says that the coordinator did not take the job.
+            Ok(Response::Error { .. }) => Stopped::Refused,
+            Ok(_) => Stopped::Misanswered,
+        }
+    }
+
     /// True when fairq does not know whether the coordinator took the stage.
     fn in_doubt(self) -> bool {
         matches!(self, Stopped::Unanswered | Stopped::Misanswered)
@@ -8030,7 +8032,7 @@ mod tests {
     }
 
     /// A stage that fairq did not send, or that the coordinator refused, is not in doubt: the
-    /// report does not say that it may be in the queue. No e2e row reaches the unsent one.
+    /// report does not say that it may be in the queue.
     #[test]
     fn a_stage_that_fairq_did_not_send_is_not_in_doubt() {
         let (group, id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());

@@ -10,6 +10,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run, a fan-out that stops says which job may be in the queue, and a stage that did not go out is not in doubt (issues #302, #303 and #309). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -1144,8 +1145,9 @@ that refuses a later stage, leaves the earlier stages in the queue. fairq then
 writes **the group id and the id of every stage that the coordinator took** to
 stderr, with the commands that show and stop them, and the exit code is not 0. A
 stage that got no answer can be in the queue too: `fairq list --group` shows what
-is there. With `--id-file`, fairq writes no file for such a pipeline, and it
-removes the file of an earlier run at that path.
+is there. A stage whose request did not go out is not in the queue, and the
+message does not say that it can be. With `--id-file`, fairq writes no file for
+such a pipeline, and it removes the file of an earlier run at that path.
 
 The name of the pipeline works in the same way as its id, with one limit: a
 pipeline takes its name from its file, so a second run of the same file has the

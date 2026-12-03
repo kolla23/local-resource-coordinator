@@ -7,6 +7,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289).
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 // Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295).
+// Modified by the local-resource-coordinator fork, 2026-12-03: the pages say what a submit with no answer leaves, for one job and for a fan-out (issues #302 and #303).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -2089,10 +2090,10 @@ One case remains: fairq submits the stages one at a time, so a coordinator that
 stops in the middle, or that refuses a later stage, leaves the earlier stages in
 the queue. fairq then writes the group id and the id of every stage that the
 coordinator took to stderr, with the commands that show and stop them. A stage
-that got no answer can be in the queue too. Read the group id from that message,
-because stdout holds the group id only when the coordinator confirmed every
-stage. With `--id-file`, fairq writes no file for such a pipeline, and it
-removes the file of an earlier run at that path.
+that got no answer can be in the queue too; one whose request did not go out is
+not. Read the group id from that message, because stdout holds the group id only
+when the coordinator confirmed every stage. With `--id-file`, fairq writes no
+file for such a pipeline, and it removes the file of an earlier run at that path.
 
 For one command and many inputs, use `--each-line`. Run `fairq help each-line`.
 
