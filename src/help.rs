@@ -2185,8 +2185,12 @@ fairq reads the whole input and tests the command first. Every fault that fairq 
 find gives an error and NO job at all.
 
 One case remains: fairq submits the jobs one at a time, so a coordinator that
-stops in the middle leaves the earlier jobs in the queue. fairq then writes the
-group id and the id of every job that it submitted, and how to stop them. Read
+stops in the middle, or that refuses a later job, leaves the earlier jobs in the
+queue. fairq then writes the
+group id and the id of every job that the coordinator took, and how to stop
+them. A job that got no answer can be in the queue too, and the message says
+so; one whose request did not go out is not. With `--id-file`, fairq writes no
+file then, and it removes the file of an earlier run. Read
 the group id from that message, because stdout holds the group id of a fan-out
 that succeeded in full.
 

@@ -31001,7 +31001,7 @@ command = ["true"]
         && took.len() == 2
         && stdout.is_empty()
         && stderr.contains("lost the coordinator at the job")
-        && stderr.contains(&format!("the group of those jobs is {}", took[0].2))
+        && stderr.contains(&format!("the group of this fan-out is {}", took[0].2))
         && stderr
             .lines()
             .any(|l| l == format!("{}: {}", took[0].0, took[0].1));
@@ -31341,5 +31341,159 @@ fn a_submit_with_no_answer_names_the_job_that_may_be_in_the_queue() {
         }
     }
     std::fs::remove_file(&earlier).ok();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `fairq submit --each-line` that stops at a line: stderr says which job may be in the queue,
+/// names the group also when no line was taken, and an earlier id file goes (#302).
+#[test]
+fn a_fan_out_that_stops_names_the_job_that_may_be_in_the_queue() {
+    const CAPS: &[&str] = &["resolve", "query", "dependencies", "groups"];
+    let dir = std::env::temp_dir().join(format!("qxflost{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = dir.join("lines.txt");
+    std::fs::write(&lines, "alpha\nbeta\ngamma\n").unwrap();
+    let earlier = dir.join("earlier.env");
+    let (lines, earlier_arg) = (lines.to_string_lossy(), earlier.to_string_lossy());
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    let of = |spec: &serde_json::Value, key: &str| spec[key].as_str().unwrap_or("none").to_string();
+    let command = |with_file: bool| {
+        let mut args = vec!["submit", "--each-line", &lines];
+        if with_file {
+            args.extend(["--id-file", &earlier_arg]);
+        }
+        args.extend(["--", "true", "{}"]);
+        args
+    };
+
+    // The control: this coordinator takes a whole fan-out, which gives the name of each job.
+    let c = ARecordingCoordinator::taking_work("flwhole", CAPS, &[], Fault::Refuse, None);
+    let out = c.fairq(&command(false));
+    let whole = c.submitted();
+    assert_eq!(out.status.code(), Some(0), "{}", text_of(&out.stderr));
+    assert_eq!(whole.len(), 3, "{:?}", c.ops());
+    assert_eq!(whole[0]["group"], text_of(&out.stdout).trim());
+
+    // The row, the count of jobs that the coordinator took before the fault, whether the
+    // command has an id file, and how the fan-out stops.
+    let rows: [(&str, usize, bool, &str); 9] = [
+        ("first", 0, true, "lost"),
+        ("second", 1, true, "lost"),
+        ("third", 2, false, "lost"),
+        ("silent", 1, false, "silent"),
+        ("another", 1, true, "another"),
+        ("refusedfirst", 0, true, "refused"),
+        ("refused", 1, true, "refused"),
+        ("unsentfirst", 0, true, "unsent"),
+        ("unsent", 1, true, "unsent"),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    for (row, taken, with_file, how) in rows {
+        let (fault, ceiling, code, says) = match how {
+            "lost" => (Fault::Close, None, 121, A_CLOSED_CONNECTION),
+            "silent" => (Fault::Silent, Some("3"), 124, NO_ANSWER_IN_TIME),
+            "another" => (Fault::Other, None, 121, ANOTHER_ANSWER),
+            "refused" => (Fault::Refuse, None, 121, A_REFUSAL),
+            _ => (Fault::LastWords, None, 121, NOT_SENT),
+        };
+        // The answers in turn: the fault after `taken` jobs. In a row that cannot send a job,
+        // the request before that job gets the last answer of its connection.
+        let (refused, before): (&'static [&'static str], usize) = match (how, taken) {
+            ("unsent", 0) => (&["capabilities"], 0),
+            ("unsent", n) => (&["submit"], n - 1),
+            (_, n) => (&["submit"], n),
+        };
+        let turns = [vec![None; before], vec![Some(fault)]].concat();
+        let fault = Fault::InTurn(Box::leak(turns.into_boxed_slice()));
+        std::fs::write(&earlier, "group=earlier\n").unwrap();
+        let name = format!("fl{row}");
+        let c = ARecordingCoordinator::taking_work(&name, CAPS, refused, fault, None);
+        let out = c.fairq_under(&command(with_file), ceiling);
+        let (stdout, stderr) = (text_of(&out.stdout), text_of(&out.stderr));
+        let took = c.submitted();
+        let mut fault = |what: &str| {
+            wrong.push(format!(
+                "{row}: {what}: code {:?}, ops {:?}, stdout: {stdout:?}, stderr: {stderr:?}",
+                out.status.code(),
+                c.ops()
+            ));
+        };
+        // The evidence that the row ran: the coordinator took `taken` jobs, the next request met
+        // the fault (in a row that could not send it, none went out), and none came after it.
+        let lines: Vec<&str> = stderr.lines().collect();
+        let cause = lines.iter().position(|l| l.starts_with(says));
+        if took.len() != taken + usize::from(how != "unsent") || cause.is_none() {
+            fault("the command must stop at the job that it could not submit");
+            continue;
+        }
+        if out.status.code() != Some(code) || !stdout.is_empty() {
+            fault("the code must be the code of the fault, and stdout must stay empty");
+        }
+        // A refused or unsent job is not in the queue; with no answer, fairq cannot know.
+        let in_doubt = !matches!(how, "refused" | "unsent");
+        let named = in_doubt || taken > 0;
+        let job = of(&whole[taken], "name");
+        let head = match how {
+            "lost" | "silent" => format!("fairq: fairq lost the coordinator at the job `{job}`"),
+            "another" => format!("gave an answer of another kind for the job `{job}`"),
+            "unsent" => format!("fairq: fairq stopped before it asked for the job `{job}`"),
+            _ => format!("fairq: the coordinator refused the job `{job}`"),
+        };
+        let said = lines.iter().position(|l| l.contains(&head));
+        if said.is_some() != (named || how == "refused") || said > cause {
+            fault("stderr must say how the fan-out stopped, before the fault of the command");
+        }
+        let doubt = format!("`{job}` may be in the queue");
+        if lines.iter().any(|l| l.contains(&doubt)) != in_doubt
+            || (!in_doubt && stderr.contains("may be in the queue"))
+        {
+            fault("stderr must say that the job with no answer may be in the queue, and no other");
+        }
+        let is_an_id_line = |l: &&&str| {
+            let id = l.split_once(": ").map(|(_, id)| id);
+            !l.starts_with("fairq:") && id.is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+        };
+        let ids: Vec<&str> = lines.iter().filter(is_an_id_line).copied().collect();
+        let want: Vec<String> = (took[..taken].iter())
+            .map(|spec| format!("{}: {}", of(spec, "name"), of(spec, "id")))
+            .collect();
+        if ids != want {
+            fault("stderr must list each job that the coordinator took, and no other");
+        }
+        if named {
+            let group = of(&took[0], "group");
+            let names_it = format!("the group of this fan-out is {group}");
+            let list = format!("`fairq list --group {group}`");
+            let kill = format!("`fairq kill {group}`");
+            let both = |l: &&str| l.contains(&list) && l.contains(&kill);
+            let remedy = lines.iter().position(both);
+            if !lines.iter().any(|l| l.contains(&names_it)) || remedy.is_none() || remedy > cause {
+                fault("stderr must name the group and the commands that show and stop it");
+            }
+        } else if stderr.contains("the group of")
+            || stderr.contains("--group")
+            || stderr.contains("No job of this fan-out is in") != (how == "refused")
+            || (how == "unsent" && stderr.contains("fan-out"))
+        {
+            fault("a fan-out with no job in the queue must say so, and name no group");
+        }
+        // The id file: none is written, and the file of an earlier run goes where a job is in
+        // the queue or can be, and the command had its path.
+        let left = |l: &&str| l.contains(&*earlier_arg) && l.contains("no file is left");
+        let unconfirmed =
+            |l: &&str| l.contains("did not confirm every job") && l.contains("no id file");
+        if named && with_file {
+            if earlier.exists() || !lines.iter().any(left) || !lines.iter().any(unconfirmed) {
+                fault("the id file of an earlier run must go, and stderr must say so");
+            }
+        } else if std::fs::read_to_string(&earlier).ok().as_deref() != Some("group=earlier\n")
+            || stderr.contains("id file")
+            || stderr.contains("is left at")
+        {
+            fault("a file that the command must not remove must stay, with no word of it");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

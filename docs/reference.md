@@ -1341,21 +1341,28 @@ a file that fairq cannot read, a file that is not UTF-8, an input with no line, 
 count above the limit, and an option that a fan-out refuses.
 
 One case remains. fairq submits the jobs one at a time, so a coordinator that
-stops in the middle of a fan-out leaves the earlier jobs in the queue. fairq then
-writes **the group id and the id of every job that it submitted**, and it says
-how to see them and how to stop them:
+stops in the middle of a fan-out, or that refuses a later job, leaves the earlier
+jobs in the queue. fairq then writes **the group id and the id of every job that
+the coordinator took**, and it says how to see them and how to stop them. A job
+that got no answer can be in the queue too, and the message says so (a job whose
+request did not go out is not):
 
 ```
 fairq: fairq lost the coordinator at the job `process-07-g.csv`. 6 jobs of this
-     fan-out are in the queue.
-fairq: the group of those jobs is 4f2c.... They are:
+     fan-out are in the queue, and `process-07-g.csv` may be in the queue too:
+     fairq does not know whether the coordinator took it.
+fairq: the group of this fan-out is 4f2c.... The coordinator took:
 ...
-fairq: Run `fairq list --group 4f2c...` to see them, and `fairq cancel <id>` or
-     `fairq kill <id>` to stop them.
+fairq: Run `fairq list --group 4f2c...` to see what is in the queue, and
+     `fairq kill 4f2c...` to stop it. A job that starts while the kill runs
+     can be left running: the kill then names it on stderr, with the command
+     that stops it.
 ```
 
 The exit code is not 0 in that case. Read the group id from the message, and
 not from stdout: stdout holds the group id of a fan-out that succeeded in full.
+With `--id-file`, fairq writes no file for such a fan-out, and it removes the
+file of an earlier run at that path.
 
 ### The limits
 

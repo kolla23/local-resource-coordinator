@@ -726,30 +726,20 @@ fn submit_each_line(args: cli::SubmitArgs) -> Result<i32> {
         // function with the group id still in this frame only. The jobs that
         // fairq already submitted are on the disk, and a user who never saw the
         // group id has no way to reach them.
-        let answer = match client.call(&Request::Submit {
+        let answer = client.call(&Request::Submit {
             spec: Box::new(spec),
             submitter: crate::sys::submitter_chain(),
-        }) {
-            Ok(answer) => answer,
-            Err(e) => {
-                partial_fan_out(
-                    &format!("fairq lost the coordinator at the job `{name}`"),
-                    group,
-                    &submitted,
-                );
-                return Err(e);
-            }
-        };
+        });
 
         match answer {
             // `deduplicated` is always false here. A fan-out refuses
             // `--dedupe-key`, so no job of it holds a key and the coordinator
             // has nothing to match a new job against.
-            Response::Submitted {
+            Ok(Response::Submitted {
                 id,
                 warning,
                 deduplicated: _,
-            } => {
+            }) => {
                 if let Some(text) = warning {
                     let head = text.lines().next().unwrap_or_default().to_string();
                     if warned.as_deref() == Some(head.as_str()) {
@@ -761,14 +751,12 @@ fn submit_each_line(args: cli::SubmitArgs) -> Result<i32> {
                 }
                 submitted.push((name, id));
             }
-            // response-fallback: report_for_a_job names the error
+            // response-fallback: the report reads the fault, and report_for_a_job names the error
             other => {
-                partial_fan_out(
-                    &format!("the coordinator refused the job `{name}`"),
-                    group,
-                    &submitted,
-                );
-                return report_for_a_job(other);
+                let how = Stopped::of(&other);
+                let id_file = args.id_file.as_ref();
+                report_a_partial_group(A_FAN_OUT, how, &name, group, &submitted, id_file);
+                return other.and_then(report_for_a_job);
             }
         }
     }
@@ -805,35 +793,6 @@ fn submit_each_line(args: cli::SubmitArgs) -> Result<i32> {
         say_that_the_id_file_failed(&format!("each job of the group {group}"), false, fault);
     }
     Ok(0)
-}
-
-/// Reports a fan-out that stopped in the middle.
-///
-/// This function exists because of the ONE thing that a user must not lose: the
-/// group id. The jobs that fairq already submitted are on the disk and they
-/// operate, and the group id is the only short handle to all of them. A message
-/// that gives the fault and no group id leaves the user with jobs that they
-/// cannot find.
-///
-/// The ids come as well. `fairq list --group` needs a coordinator, and this
-/// function frequently reports that fairq just lost the coordinator.
-fn partial_fan_out(what: &str, group: uuid::Uuid, submitted: &[(String, uuid::Uuid)]) {
-    eprintln!(
-        "fairq: {what}. {} of this fan-out {} in the queue.",
-        count_of(submitted.len(), "job"),
-        if submitted.len() == 1 { "is" } else { "are" }
-    );
-    if submitted.is_empty() {
-        return;
-    }
-    eprintln!("fairq: the group of those jobs is {group}. They are:");
-    for (name, id) in submitted {
-        eprintln!("{}: {id}", crate::job::safe_name(name));
-    }
-    eprintln!(
-        "fairq: Run `fairq list --group {group}` to see them, and `fairq cancel <id>` or \
-         `fairq kill <id>` to stop them."
-    );
 }
 
 /// The age of a job that stopped, above which `fairq list` with no option leaves
@@ -5824,12 +5783,14 @@ pub fn pipeline(args: cli::PipelineArgs) -> Result<i32> {
         &group_name,
         &mut submitted,
     ) {
-        report_a_partial_pipeline(
+        let id_file = args.id_file.as_ref();
+        report_a_partial_group(
+            A_PIPELINE,
             stop.how,
             &stop.stage,
             group,
             &submitted,
-            args.id_file.as_ref(),
+            id_file,
         );
         return stop.end.and_then(report_for_a_job);
     }
@@ -7230,67 +7191,87 @@ fn stage_request(
     Ok(spec)
 }
 
-/// Writes the report of a pipeline that stopped. Where a stage is in the queue or can be, it
+/// The words for the work that one command submits as a group: a pipeline or a fan-out.
+#[derive(Clone, Copy)]
+struct Whole {
+    unit: &'static str,
+    whole: &'static str,
+}
+
+const A_PIPELINE: Whole = Whole {
+    unit: "stage",
+    whole: "pipeline",
+};
+const A_FAN_OUT: Whole = Whole {
+    unit: "job",
+    whole: "fan-out",
+};
+
+/// Writes the report of a group that stopped. Where a job of it is in the queue or can be, it
 /// also removes the id file of an earlier run, so no later command reads an old id from it.
-fn report_a_partial_pipeline(
+fn report_a_partial_group(
+    of: Whole,
     how: Stopped,
-    stage: &str,
+    name: &str,
     group: uuid::Uuid,
     submitted: &[(String, uuid::Uuid)],
     id_file: Option<&std::path::PathBuf>,
 ) {
-    eprint!("{}", partial_pipeline_text(how, stage, group, submitted));
+    eprint!("{}", partial_group_text(of, how, name, group, submitted));
     if let (true, Some(path)) = (how.names_a_group(submitted), id_file) {
         eprintln!(
-            "fairq: the coordinator did not confirm every stage, so fairq wrote no id file.\n{}",
+            "fairq: the coordinator did not confirm every {}, so fairq wrote no id file.\n{}",
+            of.unit,
             what_is_left_at(path)
         );
     }
 }
 
-/// Says that a pipeline stopped in the middle: its group, each stage that the coordinator
-/// took, and the commands that show and stop them (#295).
-fn partial_pipeline_text(
+/// Says that a pipeline or a fan-out stopped in the middle: its group, each job that the
+/// coordinator took, and the commands that show and stop them (#295, #302).
+fn partial_group_text(
+    of: Whole,
     how: Stopped,
-    stage: &str,
+    name: &str,
     group: uuid::Uuid,
     submitted: &[(String, uuid::Uuid)],
 ) -> String {
-    let stage = safe_name(stage);
+    let Whole { unit, whole } = of;
+    let name = safe_name(name);
     let head = match how {
-        Stopped::Unsent => format!("fairq stopped before it asked for the stage `{stage}`"),
-        Stopped::Unanswered => format!("fairq lost the coordinator at the stage `{stage}`"),
-        Stopped::Refused => format!("the coordinator refused the stage `{stage}`"),
+        Stopped::Unsent => format!("fairq stopped before it asked for the {unit} `{name}`"),
+        Stopped::Unanswered => format!("fairq lost the coordinator at the {unit} `{name}`"),
+        Stopped::Refused => format!("the coordinator refused the {unit} `{name}`"),
         Stopped::Misanswered => {
-            format!("the coordinator gave an answer of another kind for the stage `{stage}`")
+            format!("the coordinator gave an answer of another kind for the {unit} `{name}`")
         }
     };
     if !how.names_a_group(submitted) {
-        // Nothing went to the coordinator, or it refused the one stage that did.
+        // Nothing went to the coordinator, or it refused the one request that did.
         return match how {
             Stopped::Refused => format!(
-                "fairq: {head}, the first of this pipeline. No stage of this pipeline is in \
+                "fairq: {head}, the first of this {whole}. No {unit} of this {whole} is in \
                  the queue.\n"
             ),
             _ => String::new(),
         };
     }
     let are = if submitted.len() == 1 { "is" } else { "are" };
-    let took = count_of(submitted.len(), "stage");
-    // The coordinator writes the record before the answer, so the stage can be there.
-    let doubt = format!("`{stage}` may be in the queue");
+    let took = count_of(submitted.len(), unit);
+    // The coordinator writes the record before the answer, so the job can be there.
+    let doubt = format!("`{name}` may be in the queue");
     let unknown = "fairq does not know whether the coordinator took it";
     let mut text = match (how.in_doubt(), submitted.is_empty()) {
         (true, true) => {
-            format!("fairq: {head}, the first of this pipeline. {doubt}: {unknown}.\n")
+            format!("fairq: {head}, the first of this {whole}. {doubt}: {unknown}.\n")
         }
         (true, false) => format!(
-            "fairq: {head}. {took} of this pipeline {are} in the queue, and {doubt} too: \
+            "fairq: {head}. {took} of this {whole} {are} in the queue, and {doubt} too: \
              {unknown}.\n"
         ),
-        (false, _) => format!("fairq: {head}. {took} of this pipeline {are} in the queue.\n"),
+        (false, _) => format!("fairq: {head}. {took} of this {whole} {are} in the queue.\n"),
     };
-    text.push_str(&format!("fairq: the group of this pipeline is {group}."));
+    text.push_str(&format!("fairq: the group of this {whole} is {group}."));
     text.push_str(if submitted.is_empty() {
         "\n"
     } else {
@@ -7301,7 +7282,8 @@ fn partial_pipeline_text(
     }
     text.push_str(&format!(
         "fairq: Run `fairq list --group {group}` to see what is in the queue, and `fairq kill \
-         {group}` to stop every stage of it.\n"
+         {group}` to stop it. A {unit} that starts while the kill runs can be left running: the \
+         kill then names it on stderr, with the command that stops it.\n"
     ));
     text
 }
@@ -8058,7 +8040,7 @@ mod tests {
             Stopped::Misanswered,
             Stopped::Unsent,
         ] {
-            let text = partial_pipeline_text(how, "test", group, &taken);
+            let text = partial_group_text(A_PIPELINE, how, "test", group, &taken);
             let remedies: Vec<&str> = text
                 .split("`")
                 .filter(|part| part.starts_with("fairq "))
@@ -8066,6 +8048,10 @@ mod tests {
             assert_eq!(remedies.len(), 2, "{text}");
             assert_eq!(remedies[0], format!("fairq list --group {group}"));
             assert_eq!(remedies[1], format!("fairq kill {group}"));
+            assert!(
+                text.contains("can be left running") && !text.contains("every"),
+                "{text}"
+            );
             for remedy in &remedies {
                 cli::Cli::try_parse_from(remedy.split_whitespace())
                     .unwrap_or_else(|e| panic!("fairq must accept its own remedy `{remedy}`: {e}"));
@@ -8086,6 +8072,9 @@ mod tests {
     fn a_stage_that_fairq_did_not_send_is_not_in_doubt() {
         let (group, id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let taken = [("build".to_string(), id)];
+        let partial_pipeline_text = |how, stage, group, taken: &[(String, uuid::Uuid)]| {
+            partial_group_text(A_PIPELINE, how, stage, group, taken)
+        };
         assert_eq!(
             partial_pipeline_text(Stopped::Unsent, "test", group, &[]),
             ""
