@@ -76,7 +76,7 @@ The Windows `connect` returns the existing `Connected` outcomes (src/paths.rs:81
 
 ### D6 Versioning: Capabilities stays
 
-No new handshake. The `Capabilities` request and `CAPABILITY_FLOOR` (src/capabilities.rs:121) stay, and a CLI keeps asking once per connection (`Client::can`, src/client.rs:483-485). This ADR adds the capability words `limits` (the coordinator enforces D5 and sends `TooLarge`) and `query-page` (D5's remedy path). A new CLI that talks to a coordinator without `query-page` keeps today's List path; its own reader is bounded either way.
+No new handshake. The `Capabilities` request and `CAPABILITY_FLOOR` (src/capabilities.rs:121) stay, and a CLI keeps asking once per connection (`Client::can`, src/client.rs:484-486). This ADR adds the capability words `limits` (the coordinator enforces D5 and sends `TooLarge`) and `query-page` (D5's remedy path). A new CLI that talks to a coordinator without `query-page` keeps today's List path; its own reader is bounded either way.
 
 ### D7 Access and attribution
 

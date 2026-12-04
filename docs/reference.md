@@ -10,6 +10,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: the row for 121 does not say that no job ran, and it names the wait whose jobs continue (issue #289). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run, a fan-out that stops says which job may be in the queue, and a stage that did not go out is not in doubt (issues #302, #303 and #309). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -71,6 +72,15 @@ An id file that fairq cannot write after the work started is no such fault: the
 code stays 0, the id is on stdout, and stderr says that the file failed. fairq
 then removes what an earlier run left at that path, also with `--wait` and in
 `fairq run`; when it cannot, stderr says that the file may hold an old id.
+A submit that gets no answer, or an answer of another kind, is such a fault,
+also in `fairq run` and with `--wait` (124 when a time limit ended the wait).
+Its job can be in the queue all the same. In `fairq submit` without
+`--each-line`, `fairq run` and `fairq rerun`, stderr then names that job by its
+id before the fault, with `fairq status`, `fairq cancel` and `fairq kill` for
+it, and fairq removes the id file of an earlier run; a request that did not go
+out, and a job that the coordinator refused, leave no job and keep that file.
+For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
+`fairq help each-line`.
 
 | Code | Meaning |
 | ---- | ------- |
@@ -1144,8 +1154,9 @@ that refuses a later stage, leaves the earlier stages in the queue. fairq then
 writes **the group id and the id of every stage that the coordinator took** to
 stderr, with the commands that show and stop them, and the exit code is not 0. A
 stage that got no answer can be in the queue too: `fairq list --group` shows what
-is there. With `--id-file`, fairq writes no file for such a pipeline, and it
-removes the file of an earlier run at that path.
+is there. A stage whose request did not go out is not in the queue, and the
+message does not say that it can be. With `--id-file`, fairq writes no file for
+such a pipeline, and it removes the file of an earlier run at that path.
 
 The name of the pipeline works in the same way as its id, with one limit: a
 pipeline takes its name from its file, so a second run of the same file has the
@@ -1330,21 +1341,28 @@ a file that fairq cannot read, a file that is not UTF-8, an input with no line, 
 count above the limit, and an option that a fan-out refuses.
 
 One case remains. fairq submits the jobs one at a time, so a coordinator that
-stops in the middle of a fan-out leaves the earlier jobs in the queue. fairq then
-writes **the group id and the id of every job that it submitted**, and it says
-how to see them and how to stop them:
+stops in the middle of a fan-out, or that refuses a later job, leaves the earlier
+jobs in the queue. fairq then writes **the group id and the id of every job that
+the coordinator took**, and it says how to see them and how to stop them. A job
+that got no answer can be in the queue too, and the message says so (a job whose
+request did not go out is not):
 
 ```
 fairq: fairq lost the coordinator at the job `process-07-g.csv`. 6 jobs of this
-     fan-out are in the queue.
-fairq: the group of those jobs is 4f2c.... They are:
+     fan-out are in the queue, and `process-07-g.csv` may be in the queue too:
+     fairq does not know whether the coordinator took it.
+fairq: the group of this fan-out is 4f2c.... The coordinator took:
 ...
-fairq: Run `fairq list --group 4f2c...` to see them, and `fairq cancel <id>` or
-     `fairq kill <id>` to stop them.
+fairq: Run `fairq list --group 4f2c...` to see what is in the queue, and
+     `fairq kill 4f2c...` to stop it. A job that starts while the kill runs
+     can be left running: the kill then names it on stderr, with the command
+     that stops it.
 ```
 
 The exit code is not 0 in that case. Read the group id from the message, and
 not from stdout: stdout holds the group id of a fan-out that succeeded in full.
+With `--id-file`, fairq writes no file for such a fan-out, and it removes the
+file of an earlier run at that path.
 
 ### The limits
 

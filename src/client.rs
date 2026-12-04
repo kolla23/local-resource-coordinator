@@ -5,6 +5,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-11-21: Client::can gives an error for a refused capabilities answer and for an answer of another kind (issue #234).
 // Modified by the local-resource-coordinator fork, 2026-11-26: a mark on the error for a refused capabilities answer and for an answer of another kind, so that a wait tells an answer from no answer (issue #214).
+// Modified by the local-resource-coordinator fork, 2026-12-03: a mark on the error of a request that did not go to the coordinator whole (issue #309).
 //! This module connects the CLI to the coordinator.
 //!
 //! If no coordinator operates, the CLI starts one. Many CLI processes can do
@@ -729,10 +730,18 @@ impl Client {
     }
 
     pub fn send(&mut self, request: &Request) -> Result<()> {
-        let mut line = serde_json::to_string(request).context("writing the request")?;
+        const SENDING: &str = "sending the request to the coordinator";
+        let mut line = serde_json::to_string(request)
+            .map_err(|e| anyhow::Error::new(e).context(NotSent("writing the request")))?;
         line.push('\n');
-        self.write_quietly(line.as_bytes())
-            .context("sending the request to the coordinator")?;
+        if let Err((went, e)) = self.write_quietly(line.as_bytes()) {
+            let e = anyhow::Error::new(e);
+            return Err(if can_be_read_whole(went, line.len()) {
+                e.context(SENDING)
+            } else {
+                e.context(NotSent(SENDING))
+            });
+        }
         self.stream.flush().ok();
         Ok(())
     }
@@ -742,7 +751,7 @@ impl Client {
     /// A coordinator that closed the connection gives `EPIPE` here, and the
     /// caller then reports it with a message and a code. Without this, the
     /// write would stop the process with a signal and say nothing.
-    fn write_quietly(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write_quietly(&mut self, bytes: &[u8]) -> Result<(), (usize, std::io::Error)> {
         use std::os::unix::io::AsRawFd;
         let fd = self.stream.as_raw_fd();
         let mut sent = 0;
@@ -767,7 +776,8 @@ impl Client {
             if e.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(e);
+            // With the error: the count of the bytes that went before it.
+            return Err((sent, e));
         }
         Ok(())
     }
@@ -944,6 +954,31 @@ pub fn an_answer(words: impl Into<String>) -> anyhow::Error {
 /// Says whether the coordinator ANSWERED, and this error holds what it said.
 pub fn is_an_answer(error: &anyhow::Error) -> bool {
     error.downcast_ref::<AnswerOfTheCoordinator>().is_some()
+}
+
+/// Marks the error of a request that did not go to the coordinator whole, so the coordinator
+/// cannot have acted on it (#309). The words are the words that the error had before the mark.
+#[derive(Debug)]
+pub struct NotSent(&'static str);
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NotSent {}
+
+/// Says whether this request did not go to the coordinator: a request that fairq could not
+/// write whole, or one that it did not start to send because the limit of the reader passed.
+pub fn was_not_sent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<NotSent>().is_some() || is_a_passed_reader_limit(error)
+}
+
+/// True when the bytes that went can be a whole request: all of it, or all but the newline
+/// at its end. The coordinator reads a line at the end of the connection too.
+fn can_be_read_whole(went: usize, len: usize) -> bool {
+    went + 1 >= len
 }
 
 /// Says whether a read ended because it reached its own limit.
@@ -1493,6 +1528,44 @@ mod tests {
             said.contains("question that you did not ask"),
             "the fault must say what it prevented: {said}"
         );
+    }
+
+    /// A request that meets a closed connection has the mark of one that did not go, with the
+    /// words it had before; a lost answer has no mark; all but the newline can be read whole.
+    #[test]
+    fn a_request_that_did_not_go_has_the_mark() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut client = Client::with_stream(ours).unwrap();
+        drop(theirs);
+        let soon = || Instant::now() + Duration::from_secs(5);
+        let e = client.call_within(&Request::Info, soon()).unwrap_err();
+        assert!(was_not_sent(&e), "{e:#}");
+        let said = format!("{e:#}");
+        assert!(
+            said.starts_with("sending the request to the coordinator: "),
+            "{said}"
+        );
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut client = Client::with_stream(ours).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut BufReader::new(theirs), &mut line).unwrap();
+            line
+        });
+        let e = client.call_within(&Request::Info, soon()).unwrap_err();
+        assert!(reader.join().unwrap().ends_with('\n'));
+        assert!(!was_not_sent(&e), "{e:#}");
+        let said = format!("{e:#}");
+        assert!(
+            said.contains("closed the connection without an answer"),
+            "{said}"
+        );
+
+        let whole = [(0, 9, false), (7, 9, false), (8, 9, true), (9, 9, true)];
+        for (went, len, can) in whole {
+            assert_eq!(can_be_read_whole(went, len), can, "{went} of {len}");
+        }
     }
 
     /// A time in a message is the time that fairq measured. A floor of one
