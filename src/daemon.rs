@@ -2776,10 +2776,12 @@ fn handle_stop_many(
         state.publish_changes();
     }
 
+    // A CancelMany reads each name at its turn, so a name finds the stages that an earlier name
+    // of the request took out of the queue; a KillMany reads them all for its one locked pass.
     let resolved: Vec<_> = handles
         .into_iter()
         .map(|handle| {
-            let found = resolve_handle(coord, &handle);
+            let found = kill.map(|_| resolve_handle(coord, &handle));
             (handle, found)
         })
         .collect();
@@ -2789,7 +2791,7 @@ fn handle_stop_many(
         Some((signal, grace_secs)) => {
             let targets: Vec<(&[uuid::Uuid], bool)> = resolved
                 .iter()
-                .filter_map(|(_, found)| found.as_ref().ok())
+                .filter_map(|(_, found)| found.as_ref()?.as_ref().ok())
                 .map(|t| (t.ids.as_slice(), t.group.is_some()))
                 .collect();
             crate::lifecycle::kill_many(coord, &targets, signal, grace_secs)
@@ -2800,6 +2802,7 @@ fn handle_stop_many(
 
     let mut outcomes = Vec::new();
     for (handle, found) in resolved {
+        let found = found.unwrap_or_else(|| resolve_handle(coord, &handle));
         let targets = match found {
             Ok(t) => t,
             Err(e) => {

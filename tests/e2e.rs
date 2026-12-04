@@ -11769,6 +11769,60 @@ fn a_kill_of_a_group_and_of_one_job_gives_each_its_own_rule() {
     );
 }
 
+/// `fairq cancel` reads each name at its turn: a group named after one of its stages, or named
+/// twice, finds the stage that an earlier name took out of the queue, and says that it stopped.
+#[test]
+fn a_cancel_of_a_stage_and_of_its_group_finds_the_stage_stopped() {
+    let h = Harness::new("cancelstagegroup", ABORT_CONFIG);
+    h.ok(&["pause", "queue"]);
+    let pipeline = h.root.join("two.toml");
+    std::fs::write(
+        &pipeline,
+        "[[jobs]]\nname = \"first\"\ncommand = [\"true\"]\n\n\
+         [[jobs]]\nname = \"second\"\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    let stages_of = |group: &str| -> Vec<String> {
+        let text = h.ok(&["list", "--group", group, "--json"]);
+        let jobs: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        jobs.iter()
+            .map(|j| j["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let group = h.ok(&["pipeline", pipeline.to_str().unwrap()]);
+    let stages = stages_of(&group);
+    assert_eq!(stages.len(), 2);
+    let out = h.fairq(&["cancel", &stages[0], &group]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{0} left the queue\n{0} already stopped\n{1} left the queue\n",
+            stages[0], stages[1]
+        )
+    );
+
+    let twice = h.ok(&["pipeline", pipeline.to_str().unwrap()]);
+    let stages = stages_of(&twice);
+    let out = h.fairq(&["cancel", &twice, &twice]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{0} left the queue\n{1} left the queue\n{0} already stopped\n{1} already stopped\n",
+            stages[0], stages[1]
+        )
+    );
+    for id in &stages {
+        assert_eq!(h.state_of(id), "cancelled");
+    }
+}
+
 /// One request names a job and then two groups. The signal of the job frees its slot, and no
 /// stage of a group starts there: every group left the queue before any signal (#315).
 #[test]

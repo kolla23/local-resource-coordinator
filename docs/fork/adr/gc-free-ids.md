@@ -36,10 +36,10 @@ An error answer stops gc with the coordinator's own text and the code 1; any oth
 
 ### D6 What the answer guarantees, and for how long
 
-A directory that a submission holds when gc asks is not removed by that gc run. A directory that the answer calls free is safe to remove while it exists without a break from the question to the removal, because a Submit refuses an id whose directory exists (src/daemon.rs:3076-3093).
+A directory that a submission holds when gc asks is not removed by that gc run. A directory that the answer calls free is safe to remove while it exists without a break from the question to the removal, because a Submit refuses an id whose directory exists (src/daemon.rs:3079-3096).
 
 The removal comes later than the answer: gc first asks the coordinator to delete each old record (src/commands.rs:6874-6878), and one such deletion can wait for a stop hook, 30 s by default (src/lifecycle.rs:486-492). If the directory goes away in that time and a Submit under the same id makes it again, gc removes the new directory. Two routes lead there, both through a resend, a Submit sent again under an id already used:
-1. gc scans `jobs/X` while a Submit holds X. That Submit's record write fails; the coordinator removes `jobs/X` and frees X (src/daemon.rs:3210, 3221). gc asks: X is free. A resend under X makes `jobs/X` again; gc then removes it.
+1. gc scans `jobs/X` while a Submit holds X. That Submit's record write fails; the coordinator removes `jobs/X` and frees X (src/daemon.rs:3213, 3224). gc asks: X is free. A resend under X makes `jobs/X` again; gc then removes it.
 2. Two gc runs and one stale `jobs/X`: both are told X is free; the first removes it, a resend under X makes it again, and the second removes that.
 
 `qex submit` never sends an id twice (src/spec.rs:919), but the protocol allows a resend and the coordinator expects one (the comment at src/daemon.rs:3203-3204). This stays open; the upgrade path below closes it. Before this fix, both routes existed and the window was wider.
