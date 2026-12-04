@@ -28,6 +28,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295).
 // Modified by the local-resource-coordinator fork, 2026-12-02: fairq pipeline writes each name of its file in the safe form (issue #305).
 // Modified by the local-resource-coordinator fork, 2026-12-03: fairq submit, run, rerun and submit --each-line name the job that may be in the queue after a lost answer and remove the id file of an earlier run, and no command says so of a request that did not go out (issues #302, #303 and #309).
+// Modified by the local-resource-coordinator fork, 2026-12-04: the report of a pipeline or a fan-out that stops no longer says that a kill can leave a job running (issue #315).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -7282,8 +7283,7 @@ fn partial_group_text(
     }
     text.push_str(&format!(
         "fairq: Run `fairq list --group {group}` to see what is in the queue, and `fairq kill \
-         {group}` to stop it. A {unit} that starts while the kill runs can be left running: the \
-         kill then names it on stderr, with the command that stops it.\n"
+         {group}` to stop it.\n"
     ));
     text
 }
@@ -8049,7 +8049,8 @@ mod tests {
             assert_eq!(remedies[0], format!("fairq list --group {group}"));
             assert_eq!(remedies[1], format!("fairq kill {group}"));
             assert!(
-                text.contains("can be left running") && !text.contains("every"),
+                text.ends_with(&format!("`fairq kill {group}` to stop it.\n"))
+                    && !text.contains("every"),
                 "{text}"
             );
             for remedy in &remedies {
