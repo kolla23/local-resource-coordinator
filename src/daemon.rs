@@ -15,6 +15,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-16: a Submit whose record write fails removes its job directory before it frees its id, and names a directory it could not remove in the answer and the log (issue #187).
 // Modified by the local-resource-coordinator fork, 2026-11-17: the FreeIds request says which ids no job and no submission in progress holds (issue #200).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-04: a KillMany stops in lifecycle::kill_many: every pipeline or fan-out of the request leaves the queue under one lock before any signal (issue #315).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -2775,9 +2776,31 @@ fn handle_stop_many(
         state.publish_changes();
     }
 
+    let resolved: Vec<_> = handles
+        .into_iter()
+        .map(|handle| {
+            let found = resolve_handle(coord, &handle);
+            (handle, found)
+        })
+        .collect();
+    // A KillMany stops in `kill_many`: every pipeline of the request leaves the queue under one
+    // lock, before any signal of the request (#315).
+    let mut killed = match kill {
+        Some((signal, grace_secs)) => {
+            let targets: Vec<(&[uuid::Uuid], bool)> = resolved
+                .iter()
+                .filter_map(|(_, found)| found.as_ref().ok())
+                .map(|t| (t.ids.as_slice(), t.group.is_some()))
+                .collect();
+            crate::lifecycle::kill_many(coord, &targets, signal, grace_secs)
+        }
+        None => Vec::new(),
+    }
+    .into_iter();
+
     let mut outcomes = Vec::new();
-    for handle in handles {
-        let targets = match resolve_handle(coord, &handle) {
+    for (handle, found) in resolved {
+        let targets = match found {
             Ok(t) => t,
             Err(e) => {
                 outcomes.push(crate::proto::StopOutcome {
@@ -2790,39 +2813,21 @@ fn handle_stop_many(
             }
         };
         let whole_pipeline = targets.group.is_some();
-        let mut lines = Vec::new();
-        for named in &targets.jobs {
-            let id = named.id;
-            let (done, answer) = if whole_pipeline && named.state.is_terminal() {
-                ("already-stopped", Response::Ok)
-            } else {
-                match kill {
-                    Some((signal, grace_secs))
-                        if !(whole_pipeline && named.state == JobState::Queued) =>
-                    {
-                        (
-                            "signalled",
-                            crate::lifecycle::kill(coord, id, signal, grace_secs),
-                        )
-                    }
-                    _ => ("left-the-queue", handle_cancel(coord, id)),
-                }
-            };
-            lines.push(match answer {
-                Response::Error { message, kind } => crate::proto::StopLine {
-                    id,
-                    did: String::from("refused"),
-                    refusal: Some(message),
-                    kind: Some(kind),
-                },
-                _ => crate::proto::StopLine {
-                    id,
-                    did: String::from(done),
-                    refusal: None,
-                    kind: None,
-                },
-            });
-        }
+        let lines = match killed.next() {
+            Some(lines) => lines,
+            None => targets
+                .jobs
+                .iter()
+                .map(|named| {
+                    let (done, answer) = if whole_pipeline && named.state.is_terminal() {
+                        ("already-stopped", Response::Ok)
+                    } else {
+                        ("left-the-queue", handle_cancel(coord, named.id))
+                    };
+                    crate::lifecycle::stop_line(named.id, done, answer)
+                })
+                .collect(),
+        };
         outcomes.push(crate::proto::StopOutcome {
             handle,
             group: targets.group,

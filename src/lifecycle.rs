@@ -1,6 +1,7 @@
 // Modified by the local-resource-coordinator fork, 2026-10-01: tests pass the clocks Coordinator::new now takes (issue #17); tests use testutil::temp_dir (issue #5).
 // Modified by the local-resource-coordinator fork, 2026-11-13: qex kill checks the job's identity before its first signal, with reap's check for a leader that ended, and a second refusal for group members qex could not verify (issue #163).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-04: fairq kill takes the stages that wait, of every pipeline or fan-out that one request names, out of the queue first, under one lock, and then signals (issue #315).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -608,13 +609,6 @@ pub fn plan_abort(
         }
         match job.status.state {
             JobState::Queued => {
-                let mut next = job.status.clone();
-                next.state = JobState::Cancelled;
-                next.finished_at = Some(now);
-                next.blocked_reason = None;
-                // A cancel that a person asked for leaves no error text. See
-                // `cancel_queued` in the daemon module.
-                next.error = None;
                 // THE RECORD GOES TO THE DISK FIRST, UNDER THE LOCK, AND THE
                 // MEMORY FOLLOWS. A coordinator can die at any moment, and
                 // the next coordinator reads the disk. A record that this
@@ -631,16 +625,8 @@ pub fn plan_abort(
                 // abort. The page cache survives the death of the
                 // coordinator, which is the death that this write protects
                 // against.
-                let written = paths::job_dir(&job.status.id)
-                    .map_err(|e| e.to_string())
-                    .and_then(|dir| {
-                        job::write_status_unsynced(&dir, &next).map_err(|e| format!("{e:#}"))
-                    });
-                match written {
-                    Ok(()) => {
-                        job.status = next.into();
-                        cancelled.push((job.status.id, job.status.clone()));
-                    }
+                match cancel_under_the_lock(job, now) {
+                    Ok(()) => cancelled.push((job.status.id, job.status.clone())),
                     Err(why) => {
                         log(&format!(
                             "fairq abort could not write the record of the job {}: {why}",
@@ -677,6 +663,22 @@ pub fn plan_abort(
     }
 }
 
+/// Cancels one job that waits, under the lock: the record goes to the disk first, as `plan_abort`
+/// says. The caller takes the id out of the queue.
+fn cancel_under_the_lock(job: &mut crate::daemon::Job, now: u64) -> Result<(), String> {
+    let mut next = job.status.clone();
+    next.state = JobState::Cancelled;
+    next.finished_at = Some(now);
+    next.blocked_reason = None;
+    // A cancel that a person asked for leaves no error text. See
+    // `cancel_queued` in the daemon module.
+    next.error = None;
+    let dir = paths::job_dir(&job.status.id).map_err(|e| e.to_string())?;
+    job::write_status_unsynced(&dir, &next).map_err(|e| format!("{e:#}"))?;
+    job.status = next.into();
+    Ok(())
+}
+
 /// Names the variable that makes the coordinator stop after the lock section
 /// of an abort. **This variable exists for the tests of fairq**, and a release
 /// build does not read it.
@@ -700,6 +702,35 @@ fn starts_now(coord: &Arc<Coordinator>, id: uuid::Uuid) -> bool {
         .get(&id)
         .map(|j| j.status.state.is_active() && j.status.pid.is_none())
         .unwrap_or(false)
+}
+
+/// Signals each job and gives the last answer of `kill` for it. A job between the queue and its
+/// first process has no pid yet, so it gets the signal again until `STARTING_WAIT` ends.
+fn signal_each<T>(
+    coord: &Arc<Coordinator>,
+    mut pending: Vec<(uuid::Uuid, T)>,
+    signal: i32,
+    grace_secs: u64,
+) -> Vec<(uuid::Uuid, T, Response)> {
+    let deadline = std::time::Instant::now() + STARTING_WAIT;
+    let mut answers = Vec::new();
+    loop {
+        let mut later = Vec::new();
+        for (id, with) in pending {
+            let answer = kill(coord, id, signal, grace_secs);
+            let refused = matches!(answer, Response::Error { .. });
+            if refused && starts_now(coord, id) && std::time::Instant::now() < deadline {
+                later.push((id, with));
+            } else {
+                answers.push((id, with, answer));
+            }
+        }
+        if later.is_empty() {
+            return answers;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        pending = later;
+    }
 }
 
 /// Stops the jobs of one scope, and empties their part of the queue.
@@ -753,38 +784,20 @@ pub fn abort(
     if keep_running {
         continues.extend(plan.running.into_iter().map(|(id, _)| id));
     } else {
-        let deadline = std::time::Instant::now() + STARTING_WAIT;
-        let mut pending = plan.running;
-        loop {
-            let mut later = Vec::new();
-            for (id, name) in pending {
-                match kill(coord, id, libc::SIGTERM, grace_secs) {
-                    Response::Ok => signalled.push(id),
-                    Response::Error { message, .. } => {
-                        if starts_now(coord, id) && std::time::Instant::now() < deadline {
-                            later.push((id, name));
-                        } else {
-                            not_stopped.push(AbortedJob {
-                                id,
-                                name,
-                                why: message,
-                            });
-                        }
-                    }
-                    other => not_stopped.push(AbortedJob {
-                        id,
-                        name,
-                        why: format!(
-                            "fairq gave an answer that this command cannot read: {other:?}"
-                        ),
-                    }),
-                }
+        for (id, name, answer) in signal_each(coord, plan.running, libc::SIGTERM, grace_secs) {
+            match answer {
+                Response::Ok => signalled.push(id),
+                Response::Error { message, .. } => not_stopped.push(AbortedJob {
+                    id,
+                    name,
+                    why: message,
+                }),
+                other => not_stopped.push(AbortedJob {
+                    id,
+                    name,
+                    why: format!("fairq gave an answer that this command cannot read: {other:?}"),
+                }),
             }
-            if later.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            pending = later;
         }
     }
 
@@ -809,6 +822,138 @@ pub fn abort(
         pause: plan.pause,
         pauses: crate::pause::views(&coord.state.lock().unwrap().paused.queue, issuer.as_deref()),
     }
+}
+
+/// Pauses `kill_many` after the signals of each target, in milliseconds. **This variable exists
+/// for the tests of fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const PAUSE_AFTER_KILL_SIGNALS: &str = "FAIRQ_TEST_PAUSE_AFTER_KILL_SIGNALS_MS";
+
+/// Makes the line of a `CancelMany` or a `KillMany` for one job: `done`, or the refusal.
+pub fn stop_line(id: uuid::Uuid, done: &str, answer: Response) -> crate::proto::StopLine {
+    match answer {
+        Response::Error { message, kind } => crate::proto::StopLine {
+            id,
+            did: String::from("refused"),
+            refusal: Some(message),
+            kind: Some(kind),
+        },
+        _ => crate::proto::StopLine {
+            id,
+            did: String::from(done),
+            refusal: None,
+            kind: None,
+        },
+    }
+}
+
+/// Answers a `KillMany` (#315). A target is the ids of one text and whether it named a pipeline.
+/// EVERY pipeline of the request leaves the queue FIRST, under ONE lock: a signal frees a slot.
+pub fn kill_many(
+    coord: &Arc<Coordinator>,
+    targets: &[(&[uuid::Uuid], bool)],
+    signal: i32,
+    grace_secs: u64,
+) -> Vec<Vec<crate::proto::StopLine>> {
+    let now = crate::sys::now_secs();
+    let mut lines = std::collections::HashMap::new();
+    let mut left = Vec::new();
+    let mut operate = vec![Vec::new(); targets.len()];
+    {
+        let mut state = coord.state.lock().unwrap();
+        state.refresh_active();
+        for (n, (ids, _)) in targets.iter().enumerate().filter(|(_, (_, whole))| *whole) {
+            for &id in *ids {
+                let stopped = matches!(state.known(id), Some(crate::daemon::Known::Stopped(_)));
+                let (done, answer) = match state.jobs.get_mut(&id) {
+                    Some(job) if job.status.state == JobState::Queued => {
+                        match cancel_under_the_lock(job, now) {
+                            Ok(()) => {
+                                left.push((id, job.status.clone()));
+                                ("left-the-queue", Response::Ok)
+                            }
+                            Err(why) => (
+                                "refused",
+                                Response::error(
+                                    ErrorKind::Internal,
+                                    format!(
+                                        "fairq could not write the record of the job {id}, so \
+                                         the job stays in the queue: {why}"
+                                    ),
+                                ),
+                            ),
+                        }
+                    }
+                    Some(job) if job.status.state.is_terminal() => {
+                        ("already-stopped", Response::Ok)
+                    }
+                    None if stopped => ("already-stopped", Response::Ok),
+                    // A stage that operates, or a record that `fairq clean` took: `kill` answers.
+                    _ => {
+                        operate[n].push((id, ()));
+                        continue;
+                    }
+                };
+                lines.insert((n, id), stop_line(id, done, answer));
+            }
+        }
+        let gone: std::collections::HashSet<uuid::Uuid> = left.iter().map(|(id, _)| *id).collect();
+        state.queue.retain(|q| !gone.contains(q));
+        state.publish_changes();
+    }
+    coord.notify();
+
+    // The stop hook of each stage that left the queue, before the signals, as `abort` runs it.
+    for (id, status) in &left {
+        if let Ok(dir) = paths::job_dir(id) {
+            crate::hook::fire_detached(&dir, status);
+        }
+    }
+
+    for (n, ((ids, whole), pending)) in targets.iter().zip(operate).enumerate() {
+        let signalled = if *whole {
+            signal_each(coord, pending, signal, grace_secs)
+        } else {
+            // ONE named job keeps the answer of `kill`, also when it waits or starts.
+            let one = |&id: &uuid::Uuid| (id, (), kill(coord, id, signal, grace_secs));
+            ids.iter().map(one).collect()
+        };
+        // A test holds the kill here: a version that signals before every pipeline left the
+        // queue leaves this time for a stage to start.
+        #[cfg(debug_assertions)]
+        if let Some(ms) = std::env::var(PAUSE_AFTER_KILL_SIGNALS)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|_| !signalled.is_empty())
+        {
+            log(&format!(
+                "fairq pauses {ms} ms after the signals of a kill because \
+                 {PAUSE_AFTER_KILL_SIGNALS} is set"
+            ));
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        for (id, (), answer) in signalled {
+            lines.insert((n, id), stop_line(id, "signalled", answer));
+        }
+    }
+
+    // Outside the lock, as `cancel_queued` does it: the write that waits for the disk.
+    for (id, status) in &left {
+        if let Ok(dir) = paths::job_dir(id) {
+            if let Err(e) = job::write_status(&dir, status) {
+                log(&format!(
+                    "the cancelled record of the job {id} did not reach the disk: {e:#}"
+                ));
+            }
+        }
+    }
+
+    let of = |(n, (ids, _)): (usize, &(&[uuid::Uuid], bool))| {
+        ids.iter()
+            .filter_map(|id| lines.remove(&(n, *id)))
+            .collect()
+    };
+    targets.iter().enumerate().map(of).collect()
 }
 
 #[cfg(test)]
@@ -1010,6 +1155,57 @@ mod tests {
         assert!(
             !status.success(),
             "the signal must reach the process of the job: {status:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A kill of a group waits for the pid of a stage that starts, as an abort does. The test
+    /// makes that state: a race against a real supervisor cannot hold the window open.
+    #[test]
+    fn a_kill_of_a_group_waits_for_the_pid_of_a_stage_that_starts() {
+        use std::os::unix::process::CommandExt;
+
+        let (_lock, _var, dir) = isolated_state();
+        let coord = Arc::new(Coordinator::new(
+            crate::config::Config::default(),
+            0,
+            crate::config::LookClocks::now(),
+        ));
+        let mut job = queued_job(Some("boot"), chain());
+        job.status.state = JobState::Starting;
+        job.status.pid = None;
+        let id = job.status.id;
+        coord.state.lock().unwrap().jobs.insert(id, job);
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("the test cannot start sleep");
+        let pid = child.id() as i32;
+
+        let late = Arc::clone(&coord);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            let mut state = late.state.lock().unwrap();
+            if let Some(job) = state.jobs.get_mut(&id) {
+                job.status.state = JobState::Running;
+                job.status.pid = Some(pid);
+            }
+        });
+
+        let lines = kill_many(&coord, &[(&[id][..], true)], libc::SIGTERM, 0);
+        writer.join().unwrap();
+
+        assert_eq!(
+            lines,
+            vec![vec![stop_line(id, "signalled", Response::Ok)]],
+            "the kill must wait for the pid and then signal the stage"
+        );
+        let status = child.wait().expect("the test cannot reap its child");
+        assert!(
+            !status.success(),
+            "the signal must reach the process of the stage: {status:?}"
         );
         std::fs::remove_dir_all(dir).ok();
     }
