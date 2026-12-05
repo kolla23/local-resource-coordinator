@@ -11,6 +11,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run, a fan-out that stops says which job may be in the queue, and a stage that did not go out is not in doubt (issues #302, #303 and #309). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-04: the report of a fan-out that stops no longer says that a kill can leave a job running (issue #315). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -1354,9 +1355,7 @@ fairq: fairq lost the coordinator at the job `process-07-g.csv`. 6 jobs of this
 fairq: the group of this fan-out is 4f2c.... The coordinator took:
 ...
 fairq: Run `fairq list --group 4f2c...` to see what is in the queue, and
-     `fairq kill 4f2c...` to stop it. A job that starts while the kill runs
-     can be left running: the kill then names it on stderr, with the command
-     that stops it.
+     `fairq kill 4f2c...` to stop it.
 ```
 
 The exit code is not 0 in that case. Read the group id from the message, and
