@@ -11,6 +11,7 @@ description: The one page that an agent needs, and the property that makes fairq
 <!-- Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-01: the stages of a pipeline are all in the queue from the first moment when the command gives 0 (issue #295). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run (issue #303). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-07: the row for 125 names the job that answers a kill with an exit code (issue #321). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -149,7 +150,7 @@ For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
 | 122 | Your wait stopped, and **the job continues.** Attach to it again. |
 | 123 | The job gave up in the queue. It reached its `--max-queue-time`. |
 | 124 | Your wait reached its time limit. **The job continues.** |
-| 125 | Something stopped the job: a kill, a cancel or a time limit. |
+| 125 | Something stopped the job: a kill, a cancel or a time limit. A job that answers a kill with an exit code that is not 0 gives 125 too, and the record keeps that code. The kill can be `fairq kill` of a job or of a group, `fairq abort`, or Ctrl-C on `fairq run`. |
 | 126 | A job that this job needed did not succeed. |
 | 127 | There is no job with that id. |
 | 128 and up | **fairq itself died from a signal.** The job is not described, and it can still operate. |

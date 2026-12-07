@@ -29,6 +29,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-02: fairq pipeline writes each name of its file in the safe form (issue #305).
 // Modified by the local-resource-coordinator fork, 2026-12-03: fairq submit, run, rerun and submit --each-line name the job that may be in the queue after a lost answer and remove the id file of an earlier run, and no command says so of a request that did not go out (issues #302, #303 and #309).
 // Modified by the local-resource-coordinator fork, 2026-12-04: the report of a pipeline or a fan-out that stops no longer says that a kill can leave a job running (issue #315).
+// Modified by the local-resource-coordinator fork, 2026-12-07: three notes on fairq run name the job that answers a stop with an exit code (issue #321).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -6222,8 +6223,8 @@ fn catch_run_signals() {
 /// exit code are the same as before. The command takes a place in the queue, so
 /// it waits when the machine is busy, and it holds a claim while it operates.
 ///
-/// The exit code is the exit code of the job ONLY when the job ran. A job that
-/// something stopped gave no exit code of its own, and this command then gives
+/// The exit code is the exit code of the job ONLY when the job ran. For a job that
+/// something stopped, also one that answered with a code, this command gives
 /// the code of the state, which is the code of `fairq wait`. See `exit_code_for`.
 ///
 /// A job of `fairq run` is a job like any other. It has a record, a log file and
@@ -6774,7 +6775,7 @@ fn status_without_the_coordinator(
     })
 }
 
-/// Writes why `fairq run` stopped, when the job gave no exit code of its own.
+/// Writes why `fairq run` stopped, when its code is not the exit code of the job.
 ///
 /// The exit code speaks to a script. A person, and an agent that reads the
 /// output, needs the sentence as well. The important case is the job that a
@@ -8407,8 +8408,8 @@ mod tests {
         );
     }
 
-    /// A job that something stopped gave no exit code of its own. `fairq run`
-    /// must give the code of the state, and not 1.
+    /// A job that something stopped gives the code of its state, also when it gave
+    /// a code of its own. `fairq run` must give that code, and not 1.
     ///
     /// 1 is the most common code of a program that failed. With 1, an agent
     /// cannot separate "my job failed" from "another agent on this machine
