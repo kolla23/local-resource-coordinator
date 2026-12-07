@@ -22129,7 +22129,12 @@ fn a_job_that_answers_a_kill_with_the_exit_code_zero_is_completed() {
 #[test]
 fn a_kill_with_another_signal_ends_a_job_with_retries() {
     let h = Harness::new("killint", ABORT_CONFIG);
-    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, ":");
+    // Bash on macOS answers an INT in `wait` with the code 129, so the signal goes to `sleep`.
+    let first = format!(
+        "touch {}/ready; exec sleep 60",
+        h.root.join("control").display()
+    );
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, &first);
     h.ok(&["kill", &id, "--signal", "INT", "--grace", "30s"]);
     assert_the_first_attempt_was_the_last(&h, &id, &c, "killed", (None, Some(2)), 125);
 }
