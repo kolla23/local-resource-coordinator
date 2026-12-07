@@ -12,6 +12,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run, a fan-out that stops says which job may be in the queue, and a stage that did not go out is not in doubt (issues #302, #303 and #309). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-04: the report of a fan-out that stops no longer says that a kill can leave a job running (issue #315). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-07: a job that answers fairq kill with an exit code reports killed and starts no new attempt (issue #321). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -95,7 +96,7 @@ For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
 | 122 | Your wait stopped, and the job did not. Attach to it again. |
 | 123 | The job gave up in the queue. It reached its `--max-queue-time`. |
 | 124 | Your wait reached its time limit. The job continues. |
-| 125 | Something stopped the job: a kill, a cancel or a time limit. |
+| 125 | Something stopped the job: a kill, a cancel or a time limit. A job that answers a kill with an exit code that is not 0 gives 125 too, and the record keeps that code. The kill can be `fairq kill` of a job or of a group, `fairq abort`, or Ctrl-C on `fairq run`. |
 | 126 | The job did not run, because a job that it needed failed. |
 | 127 | There is no job with that id. |
 | 128 and up | **fairq itself died from a signal.** The job is not described. It can still operate, so attach to it again. |
@@ -140,8 +141,8 @@ what happened: your command died, and your job did not.
 #### Read 125 with care
 
 A job of `fairq run` or of `fairq submit --wait` is a job like any other, so
-`fairq kill` and `fairq cancel` from a different command can stop it. Such a job
-gave no exit code of its own, and the command then gives 125. Both commands also
+`fairq kill` and `fairq cancel` from a different command can stop it. The command
+then gives 125, also when the job answers with a code that is not 0. Both commands also
 write a line to stderr that names the cause, and that line says when this
 command did not stop the job.
 
@@ -503,7 +504,9 @@ fairq status $ID --json      # the usage field gives max_rss and cpu_secs
 ```
 
 `fairq kill` writes a mark before it sends the signal, and that mark always wins.
-A job that you stopped reports `killed`, and never `oom`.
+A job that you stopped reports `killed`, and never `oom`. A job that answers the
+signal with an exit code that is not 0 reports `killed` too: the record keeps the
+code, the wait gives 125, and a job with `--retries` starts no new attempt.
 
 **macOS keeps no such count.** A `SIGKILL` that no fairq command sent gives the
 state `killed` and the code 125 there, and the record says that fairq could not
@@ -2174,7 +2177,7 @@ The job supplies these variables. A variable with no value is empty text.
 | `FAIRQ_JOB_ID` | the job id |
 | `FAIRQ_JOB_NAME` | the job name, in the safe form that `fairq list` shows |
 | `FAIRQ_STATE` | the final state |
-| `FAIRQ_EXIT_CODE` | the exit code of the job, if the job ran to its own end |
+| `FAIRQ_EXIT_CODE` | the exit code of the job, when the job gave one |
 | `FAIRQ_SIGNAL` | the signal number, if a signal stopped the job |
 | `FAIRQ_ELAPSED_SECS` | the seconds that the job ran |
 | `FAIRQ_CWD` | the directory of the job |
@@ -2207,8 +2210,9 @@ character in them with a space. A NUL byte is the reason: the system takes no
 variable that holds one, and the hook of that job would not start at all.
 
 `FAIRQ_EXIT_CODE` is the code of the JOB, and it is the number that `fairq run`
-gives for a job that ran to its own end. It is EMPTY for a job that something
-stopped, because such a job produced no code of its own; `FAIRQ_STATE` says what
+gives for a job that ran to its own end. It is EMPTY for a job that produced no
+code of its own. A job that answers `fairq kill` with an exit code that is not 0
+keeps that code here, and its state is `killed`; `FAIRQ_STATE` says what
 happened, with the same word that `fairq status` prints. Read `FAIRQ_STATE` first
 and `FAIRQ_EXIT_CODE` after it. See [Exit codes of `fairq run`](#exit-codes-of-fairq-run).
 

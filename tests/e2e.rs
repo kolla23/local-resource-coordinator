@@ -65,6 +65,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-02: tests that fairq pipeline writes each name of its file in the safe form (issue #305).
 // Modified by the local-resource-coordinator fork, 2026-12-03: rows for a submit with no answer in submit, run, rerun, each-line and pipeline, and a test coordinator that ends a connection after an answer (issues #302, #303 and #309).
 // Modified by the local-resource-coordinator fork, 2026-12-04: rows for a kill that leaves no stage of a group to start in a slot that it frees, for one group and for a group named after another job (issue #315).
+// Modified by the local-resource-coordinator fork, 2026-12-07: rows for a kill that a job with --retries answers with an exit code, for the order of the tests in classify, and for the mark that an attempt finds at its start (issue #321).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -22045,30 +22046,16 @@ fn a_kill_for_memory_is_reported_and_fairq_acts_on_it_in_no_way() {
     );
 }
 
-/// A mark that says how an attempt stopped must not stay for the next attempt.
-///
-/// A job with `--retries` can stop in two different ways. `fairq kill` stopped
-/// attempt 1 here, and attempt 2 ran to its end. The mark of the first attempt
-/// stayed before, so attempt 2 said that a command stopped it. The record then
-/// named a cause that no command made.
-#[test]
-fn a_mark_from_one_attempt_does_not_decide_the_next_attempt() {
-    let h = Harness::new(
-        "oommarks",
-        "[peers]\nenabled = false\n\
-         [system]\nreserve_mem = \"0\"\nmax_pressure = 100\n\
-         [budget]\ncpu = \"2\"\nmem = \"1GB\"\n",
-    );
+/// Starts a `--retries 2` job, and gives its id and its control directory once attempt 1 operates.
+/// Attempt 1 runs `first`, writes `ready` and waits; a later attempt ends with the code 0 at once.
+fn a_job_with_retries_whose_first_attempt_waits(h: &Harness, first: &str) -> (String, PathBuf) {
     let c = h.root.join("control");
     std::fs::create_dir_all(&c).unwrap();
-
     let script = format!(
         "n=$(cat {c}/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}/n; \
-         if [ $n -eq 1 ]; then trap 'exit 3' TERM; touch {c}/ready; sleep 60 & wait; fi; \
-         exit 0",
+         if [ $n -eq 1 ]; then {first}; touch {c}/ready; sleep 60 & wait; fi; exit 0",
         c = c.display()
     );
-
     let id = h.submit(&[
         "submit",
         "--retries",
@@ -22082,25 +22069,326 @@ fn a_mark_from_one_attempt_does_not_decide_the_next_attempt() {
         "-c",
         &script,
     ]);
-
-    // Stop attempt 1 with a command. The job answers with the exit code 3, so
-    // its state is `failed` and `--retries` starts it again.
+    // The job can write `ready` before the record holds its pid, and a kill is refused until then.
     h.until("attempt 1 operates", Duration::from_secs(30), || {
-        c.join("ready").exists()
+        c.join("ready").exists() && h.has_started(&id)
     });
-    h.ok(&["kill", &id, "--signal", "TERM", "--grace", "30s"]);
+    (id, c)
+}
 
-    h.ok(&["wait", &id, "--timeout", "90s"]);
+/// Waits for the job of `a_job_with_retries_whose_first_attempt_waits` and checks how it ended:
+/// the state, the exit code, the signal, the code of `fairq wait`, and that it ran one time.
+fn assert_the_first_attempt_was_the_last(
+    h: &Harness,
+    id: &str,
+    c: &Path,
+    state: &str,
+    ended: (Option<i64>, Option<i64>),
+    wait_code: i32,
+) {
+    let wait = h.fairq_within(&["wait", id, "--timeout", "90s"], Duration::from_secs(120));
+    let s = h.status_json(id);
+    assert_eq!(s["state"], state, "the state of the job: {s}");
+    assert_eq!(s["attempts"], 1, "no new attempt may start: {s}");
+    assert_eq!(s["retries_left"], 2, "no `--retries` credit is spent: {s}");
+    assert_eq!(
+        (s["exit_code"].as_i64(), s["signal"].as_i64()),
+        ended,
+        "the record keeps the exit code and the signal of the job: {s}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(c.join("n")).unwrap().trim(),
+        "1",
+        "the job ran one time"
+    );
+    assert_eq!(wait.status.code(), Some(wait_code), "the wait: {s}");
+}
+
+/// A kill of a job with `--retries` ends it, also when the job answers the signal with an exit
+/// code of its own: a trapped TERM and `exit 3` gave `failed`, and the job started again (#321).
+#[test]
+fn a_kill_of_a_job_with_retries_that_answers_with_an_exit_code_starts_no_new_attempt() {
+    let h = Harness::new("killretry", ABORT_CONFIG);
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, "trap 'exit 3' TERM");
+    h.ok(&["kill", &id, "--signal", "TERM", "--grace", "30s"]);
+    assert_the_first_attempt_was_the_last(&h, &id, &c, "killed", (Some(3), None), 125);
+}
+
+/// A job that answers a kill with the exit code 0 completed: the mark of the kill does not turn a
+/// success into `killed`.
+#[test]
+fn a_job_that_answers_a_kill_with_the_exit_code_zero_is_completed() {
+    let h = Harness::new("killzero", ABORT_CONFIG);
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, "trap 'exit 0' TERM");
+    h.ok(&["kill", &id, "--signal", "TERM", "--grace", "30s"]);
+    assert_the_first_attempt_was_the_last(&h, &id, &c, "completed", (Some(0), None), 0);
+}
+
+/// A kill with a signal that is not TERM or KILL, which ends the job by that signal, gives
+/// `killed` and no new attempt: without the mark, that signal gives `failed`.
+#[test]
+fn a_kill_with_another_signal_ends_a_job_with_retries() {
+    let h = Harness::new("killint", ABORT_CONFIG);
+    // Bash on macOS answers an INT in `wait` with the code 129, so the signal goes to `sleep`.
+    let first = format!(
+        "touch {}/ready; exec sleep 60",
+        h.root.join("control").display()
+    );
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, &first);
+    h.ok(&["kill", &id, "--signal", "INT", "--grace", "30s"]);
+    assert_the_first_attempt_was_the_last(&h, &id, &c, "killed", (None, Some(2)), 125);
+}
+
+/// `fairq abort` stops a job with `--retries` for good too, when the job answers its TERM with an
+/// exit code of its own (#321).
+#[test]
+fn an_abort_of_a_job_with_retries_that_answers_with_an_exit_code_starts_no_new_attempt() {
+    let h = Harness::new("abortretry", ABORT_CONFIG);
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, "trap 'exit 3' TERM");
+    let out = h.fairq_within(
+        &["abort", "--all", "--json", "--grace", "30s"],
+        Duration::from_secs(60),
+    );
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let report: serde_json::Value = serde_json::from_str(&said).expect("the report of the abort");
+    assert_eq!(
+        report["signalled"],
+        serde_json::json!([id]),
+        "the abort signals the job: {said}"
+    );
+    assert_the_first_attempt_was_the_last(&h, &id, &c, "killed", (Some(3), None), 125);
+}
+
+/// A time limit that fired before a kill keeps the state `timeout`: the mark of the kill decides
+/// only an attempt that the time limit did not stop.
+#[test]
+fn a_kill_after_the_time_limit_fired_keeps_the_state_timeout() {
+    let h = Harness::new("killtimeout", ABORT_CONFIG);
+    let c = h.root.join("control");
+    std::fs::create_dir_all(&c).unwrap();
+    let script = format!(
+        "trap 'touch {c}/fired' TERM; while :; do sleep 0.2; done",
+        c = c.display()
+    );
+    let id = h.submit(&[
+        "submit",
+        "--timeout",
+        "1s",
+        "--mem",
+        "128MB",
+        "--cpu",
+        "1",
+        "--",
+        "bash",
+        "-c",
+        &script,
+    ]);
+    h.until(
+        "the time limit sends its TERM",
+        Duration::from_secs(30),
+        || c.join("fired").exists(),
+    );
+    h.ok(&["kill", &id, "--signal", "KILL"]);
+    let wait = h.fairq_within(&["wait", &id, "--timeout", "90s"], Duration::from_secs(120));
     let s = h.status_json(&id);
 
-    assert_eq!(
-        s["state"], "completed",
-        "the mark of attempt 1 must not decide attempt 2: {s}"
+    assert!(
+        h.job_dir(&id).join("killed-by-user").exists(),
+        "the kill wrote its mark"
     );
-    assert_eq!(s["attempts"], 2, "one kill, then one run: {s}");
+    assert_eq!(s["state"], "timeout", "the time limit fired first: {s}");
+    assert_eq!(wait.status.code(), Some(125), "the wait: {s}");
+}
+
+/// A mark on the disk at the start of an attempt does not decide that attempt. No command writes
+/// one then, so the test writes it for a job that waits; the attempt ends as a kill for memory.
+#[test]
+fn a_mark_that_an_attempt_finds_at_its_start_does_not_decide_that_attempt() {
+    let h = Harness::new("stalemark", ABORT_CONFIG);
+    let job = OomJob::new(&h);
+    let control = h.root.join("control");
+    let script = format!(
+        "until [ -f {c}/dir ]; do sleep 0.1; done; echo 1 > \"$(cat {c}/dir)/oom\"; kill -9 $$",
+        c = control.display()
+    );
+    h.ok(&["pause", "queue"]);
+    let id = h.submit(&["submit", "--mem", "128MB", "--", "bash", "-c", &script]);
+    let mark = h.job_dir(&id).join("killed-by-user");
+    std::fs::write(&mark, b"1").unwrap();
+    h.ok(&["resume", "--all"]);
+    job.release(&h, &id);
+
+    let wait = h.fairq_within(&["wait", &id, "--timeout", "60s"], Duration::from_secs(120));
+    let s = h.status_json(&id);
+    assert_eq!(s["state"], "oom", "no command stopped this attempt: {s}");
+    assert_eq!(wait.status.code(), Some(99), "the wait: {s}");
+    assert!(!mark.exists(), "the attempt deleted the mark at its start");
+}
+
+/// A kill that wrote its mark and then sent no signal still ends the retries of that attempt: the
+/// mark records that a command asked for the stop, and the record keeps the job's own exit code.
+#[test]
+#[cfg(unix)]
+fn a_kill_that_sent_no_signal_still_ends_the_retries_of_the_attempt() {
+    let h = Harness::new("killrefused", ABORT_CONFIG);
+    let id = h.submit(&[
+        "submit",
+        "--retries",
+        "2",
+        "--mem",
+        "128MB",
+        "--cpu",
+        "1",
+        "--",
+        TESTJOB,
+        "leave-group",
+        "sleep",
+        "5",
+        "exit",
+        "3",
+    ]);
+    h.until(
+        "the leader leaves its group",
+        Duration::from_secs(30),
+        || {
+            h.status_json(&id)["pid"]
+                .as_i64()
+                .is_some_and(|p| unsafe { libc::getpgid(p as i32) } != p as i32)
+        },
+    );
+    let out = h.fairq(&["kill", &id]);
+    assert_unconfirmed_reply(&out, &id);
+
+    let wait = h.fairq_within(&["wait", &id, "--timeout", "90s"], Duration::from_secs(120));
+    let s = h.status_json(&id);
+    assert_eq!(s["state"], "killed", "a command asked for the stop: {s}");
+    assert_eq!(s["attempts"], 1, "no new attempt may start: {s}");
     assert_eq!(
-        s["retries_left"], 1,
-        "attempt 1 must spend one `--retries` credit: {s}"
+        s["exit_code"], 3,
+        "the record keeps the job's own code: {s}"
+    );
+    assert_eq!(wait.status.code(), Some(125), "the wait: {s}");
+}
+
+/// The stop hook of a job that answers a kill with an exit code gets the state `killed` and that
+/// code: FAIRQ_EXIT_CODE is the field of the record, which keeps the code of the job.
+#[test]
+fn the_stop_hook_of_a_killed_job_gets_the_exit_code_the_job_answered_with() {
+    let h = Harness::new("killhook", ABORT_CONFIG);
+    h.write_config(&format!(
+        "{ABORT_CONFIG}[hooks]\non_stop = [\"sh\", \"-c\", \
+         \"echo $FAIRQ_STATE $FAIRQ_EXIT_CODE >> {}\"]\n",
+        h.root.join("hook.txt").display()
+    ));
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, "trap 'exit 3' TERM");
+    h.ok(&["kill", &id, "--signal", "TERM", "--grace", "30s"]);
+    assert_the_first_attempt_was_the_last(&h, &id, &c, "killed", (Some(3), None), 125);
+    h.until(
+        "the stop hook wrote its line",
+        Duration::from_secs(30),
+        || !h.hook_lines().is_empty(),
+    );
+    assert_eq!(
+        h.hook_lines(),
+        ["killed 3"],
+        "one run of the hook, with the state and the code"
+    );
+}
+
+/// A job that answers a kill with an exit code is selected as `killed`, not as `failed`: by the
+/// `on_stop_states` for failures that `fairq help config` shows, and by `fairq list --state`.
+#[test]
+fn a_job_that_answers_a_kill_with_an_exit_code_is_selected_as_killed_and_not_as_failed() {
+    let h = Harness::new("killselect", ABORT_CONFIG);
+    h.write_config(&format!(
+        "{ABORT_CONFIG}[hooks]\non_stop_states = [\"failed\", \"timeout\", \"oom\"]\n\
+         on_stop = [\"sh\", \"-c\", \"echo $FAIRQ_JOB_NAME $FAIRQ_STATE >> {}\"]\n",
+        h.root.join("hook.txt").display()
+    ));
+    let ready = h.root.join("ready");
+    let script = format!(
+        "trap 'exit 3' TERM; touch {}; sleep 60 & wait",
+        ready.display()
+    );
+    let answers = h.submit(&[
+        "submit", "--name", "answers", "--mem", "128MB", "--cpu", "1", "--", "bash", "-c", &script,
+    ]);
+    h.until("the job set its trap", Duration::from_secs(30), || {
+        ready.exists() && h.has_started(&answers)
+    });
+    let supervisor = h.status_json(&answers)["supervisor_pid"].as_i64().unwrap() as i32;
+    h.ok(&["kill", &answers, "--signal", "TERM", "--grace", "30s"]);
+    let wait = h.fairq_within(
+        &["wait", &answers, "--timeout", "90s"],
+        Duration::from_secs(120),
+    );
+    // The supervisor runs the hook's filter as its last step, so its end shows that the filter ran.
+    h.until(
+        "the supervisor of the killed job stops",
+        Duration::from_secs(30),
+        || Harness::stopped(supervisor),
+    );
+    let fails = h.submit(&["submit", "--name", "fails", "--", "bash", "-c", "exit 3"]);
+    h.fairq(&["wait", &fails]);
+    h.until(
+        "the hook of the failed job wrote its line",
+        Duration::from_secs(30),
+        || h.hook_lines().iter().any(|l| l.starts_with("fails ")),
+    );
+    let names = |state: &str| -> Vec<String> {
+        let text = h.ok(&["list", "--state", state, "--json"]);
+        let jobs: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+        let mut names: Vec<String> = jobs
+            .iter()
+            .map(|j| j["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        (h.hook_lines(), names("failed"), names("killed")),
+        (
+            vec!["fails failed".to_string()],
+            vec!["fails".to_string()],
+            vec!["answers".to_string()]
+        ),
+        "the hook for failures and `--state` select the killed job as killed"
+    );
+    assert_eq!(wait.status.code(), Some(125), "the wait of the killed job");
+}
+
+/// Ctrl-C on `fairq run` stops a job that answers the TERM with an exit code of its own: the
+/// command gives 125 and says that it stopped the job, and the record keeps the code (#321).
+#[test]
+fn ctrl_c_on_fairq_run_gives_125_for_a_job_that_answers_with_an_exit_code() {
+    let h = Harness::with_default_config("runtrap");
+    let ready = h.root.join("ready");
+    let script = format!(
+        "trap 'exit 3' TERM; touch {}; sleep 60 & wait",
+        ready.display()
+    );
+    let (child, id) = h.run_bg(&["--", "bash", "-c", &script]);
+    h.until("the job set its trap", Duration::from_secs(30), || {
+        ready.exists() && h.has_started(&id)
+    });
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+
+    let out = wait_run(child, "Ctrl-C stopped the job");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let s = h.status_json(&id);
+    assert_eq!(
+        out.status.code(),
+        Some(125),
+        "the code of `fairq run`: {err}"
+    );
+    assert!(
+        err.contains("this command stopped the job"),
+        "`fairq run` says that it stopped the job: {err}"
+    );
+    assert_eq!(s["state"], "killed", "a command stopped this job: {s}");
+    assert_eq!(
+        s["exit_code"], 3,
+        "the record keeps the job's own code: {s}"
     );
 }
 

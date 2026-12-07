@@ -8,6 +8,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-30: a failed id file after an accepted job says that the work runs, keeps the exit code, and removes the earlier file at its path (issue #292).
 // Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295).
 // Modified by the local-resource-coordinator fork, 2026-12-03: the pages say what a submit with no answer leaves, for one job and for a fan-out (issues #302 and #303).
+// Modified by the local-resource-coordinator fork, 2026-12-07: the state killed names the job that answers a kill with an exit code, and that no new attempt starts (issue #321).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -180,7 +181,11 @@ Exit codes
                 The page of `fairq top` that a person watches keeps drawing and
                 gives 0: a display that drew did its work, and `--once` is a
                 query that an agent reads.
-      125       something stopped the job: a kill, a cancel or a time limit
+      125       something stopped the job: a kill, a cancel or a time limit.
+                A job that answers a kill with an exit code that is not 0
+                gives 125 too, and the record keeps that code. The kill can
+                be `fairq kill` of a job or of a group, `fairq abort`, or
+                Ctrl-C on `fairq run`.
       126       a job that this job needed did not succeed
       127       there is no job with that id
     128 and up  FAIRQ ITSELF died from a signal. The job is not described, and it
@@ -987,7 +992,7 @@ The job supplies these variables. A variable with no value is empty text.
     FAIRQ_JOB_ID        the job id
     FAIRQ_JOB_NAME      the job name, in the safe form that `fairq list` shows
     FAIRQ_STATE         the final state
-    FAIRQ_EXIT_CODE     the exit code of the job, if the job ran to its own end
+    FAIRQ_EXIT_CODE     the exit code of the job, when the job gave one
     FAIRQ_SIGNAL        the signal number, if a signal stopped the job
     FAIRQ_ELAPSED_SECS  the seconds that the job ran
     FAIRQ_CWD           the directory of the job
@@ -1008,8 +1013,9 @@ stands. A hook that needs the name that the submitter typed reads `status.json`
 in FAIRQ_JOB_DIR. FAIRQ_TAGS and FAIRQ_CWD have no such rule, so fairq replaces each
 control character in them with a space.
 
-FAIRQ_EXIT_CODE is the code of the JOB. It is empty for a job that something
-stopped, because such a job gave no code of its own. Read FAIRQ_STATE first: it
+FAIRQ_EXIT_CODE is the code of the JOB. It is empty for a job that gave no code
+of its own. A job that answers `fairq kill` with an exit code that is not 0
+keeps that code here, and its state is `killed`. Read FAIRQ_STATE first: it
 holds the same word that `fairq status` prints. Run `fairq help exit-codes` for the
 codes of the commands.
 
@@ -1471,7 +1477,9 @@ fairq job states
     running     the job operates.
     completed   the job stopped with the exit code 0.
     failed      the job stopped with an exit code that is not 0.
-    killed      the command `fairq kill` stopped the job.
+    killed      the command `fairq kill` stopped the job, and no new attempt
+                starts. A job that answers the signal with an exit code that
+                is not 0 has this state too, and the record keeps the code.
     timeout     the job used more time than its `--timeout` value.
     expired     the job waited more time than its `--max-queue-time` value,
                 so it never started. There is no output and no exit code.
@@ -2322,7 +2330,11 @@ obeys it.
                 The page of `fairq top` that a person watches keeps drawing and
                 gives 0: a display that drew did its work, and `--once` is a
                 query that an agent reads.
-      125       something stopped the job: a kill, a cancel or a time limit
+      125       something stopped the job: a kill, a cancel or a time limit.
+                A job that answers a kill with an exit code that is not 0
+                gives 125 too, and the record keeps that code. The kill can
+                be `fairq kill` of a job or of a group, `fairq abort`, or
+                Ctrl-C on `fairq run`.
       126       the job did not run, because a job that it needed did not succeed
       127       there is no job with that id
     128 and up  FAIRQ ITSELF died from a signal. The job is not described. It can
@@ -2444,8 +2456,8 @@ writes it to the log file, so the context of an agent stays small; read the part
 that you want with `fairq logs --grep`.
 
 A job of either command is a job like any other, so `fairq kill` and `fairq cancel`
-from a DIFFERENT command can stop it. That job gave no exit code of its own, and
-the command then gives 125 and not 1: 125 says that something stopped your work
+from a DIFFERENT command can stop it. The command then gives 125 and not 1, also
+when the job answers the kill with a code that is not 0: something stopped your work
 before it could finish. Both commands also write a line to stderr that names the
 cause, and that line says when this command did not stop the job.
 

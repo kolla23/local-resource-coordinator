@@ -12,6 +12,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-13: the check in kill_what_the_job_left is its own function with three verdicts, so qex kill uses it before its first signal (issue #163).
 // Modified by the local-resource-coordinator fork, 2026-11-13: a debug-only pause before kill_what_the_job_left's check, for the tests, and group_has_no_process, recovery's probe (issue #162).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-07: a job that answers fairq kill with an exit code that is not 0 is killed and starts no new attempt (issue #321).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -606,10 +607,10 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     // job has no process id yet, so `fairq kill` refuses the job and can write no
     // mark, and no job process operates that the kernel can stop.
     //
-    // Without this step, a job with `--retries` that a command stopped on the
-    // first attempt kept that mark for ever. A second attempt that the kernel
-    // stopped for memory then said that a command stopped it, and the lesson of
-    // the kill for memory went away.
+    // Without this step, the mark of a kill that read the pid of an attempt and
+    // wrote the mark only after fairq decided that attempt stays for the next
+    // one. An attempt that the kernel stopped for memory then says that a command
+    // stopped it, and the lesson of the kill for memory goes away.
     crate::enforce::clear_user_kill(&dir);
     crate::enforce::clear_oom(&dir);
 
@@ -1592,13 +1593,13 @@ fn classify(
         return JobState::Timeout;
     }
 
-    // A kill from a command wins against every other test.
+    // A kill from a command wins against every test below, whatever the exit of the job.
     //
-    // `fairq kill` writes a mark before it sends the signal. The state `oom`
-    // names the memory of the machine as the cause, so a job that a person
-    // stopped must never take that state: fairq would give the reader a cause
-    // that the reader knows is false.
-    if signal.is_some() && crate::enforce::was_user_killed(dir) {
+    // `fairq kill` writes a mark before it sends the signal. A job that answers with an exit
+    // code of its own is not `failed`: `--retries` would start again what a person stopped
+    // (#321). The state `oom` names the memory of the machine as the cause, and the person
+    // who sent the kill knows that this cause is false.
+    if crate::enforce::was_user_killed(dir) {
         return JobState::Killed;
     }
 
