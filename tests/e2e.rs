@@ -66,6 +66,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-03: rows for a submit with no answer in submit, run, rerun, each-line and pipeline, and a test coordinator that ends a connection after an answer (issues #302, #303 and #309).
 // Modified by the local-resource-coordinator fork, 2026-12-04: rows for a kill that leaves no stage of a group to start in a slot that it frees, for one group and for a group named after another job (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-07: rows for a kill that a job with --retries answers with an exit code, for the order of the tests in classify, and for the mark that an attempt finds at its start (issue #321).
+// Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill whose mark cannot be made (issue #328).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -30899,10 +30900,20 @@ fn a_killed_by_user_link_is_not_written() {
     });
     plant_job(&h.job_dir(&id), "killed-by-user", &target);
 
-    // The coordinator writes the mark before it sends the signal, and answers after both.
+    // The coordinator refuses the kill: it cannot make the mark, so it sends no signal (#328).
+    let out = h.fairq(&["kill", &id, "--grace", "1s"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(1) && stderr.contains("fairq could not record the kill"),
+        "the kill must be refused: {}",
+        kill_said(&out)
+    );
+    assert_unchanged(&target);
+    assert_eq!(h.state_of(&id), "running");
+
+    std::fs::remove_file(h.job_dir(&id).join("killed-by-user")).unwrap();
     h.ok(&["kill", &id, "--grace", "1s"]);
     h.fairq_within(&["wait", &id, "--timeout", "30s"], Duration::from_secs(60));
-
     assert_unchanged(&target);
     assert_eq!(h.state_of(&id), "killed");
 }
@@ -32113,4 +32124,144 @@ fn a_fan_out_that_stops_names_the_job_that_may_be_in_the_queue() {
     }
     std::fs::remove_dir_all(&dir).ok();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Starts the job of `a_job_with_retries_whose_first_attempt_waits` with a TERM trap that writes
+/// `control/termed` and ends with the code 3, and puts a link to no file at the name of the mark.
+fn a_job_whose_kill_cannot_be_recorded(h: &Harness) -> (String, PathBuf, PathBuf) {
+    let trap = format!(
+        "trap 'touch {}/termed; exit 3' TERM",
+        h.root.join("control").display()
+    );
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(h, &trap);
+    let mark = h.job_dir(&id).join("killed-by-user");
+    std::os::unix::fs::symlink(h.root.join("no-such-file"), &mark).unwrap();
+    (id, c, mark)
+}
+
+/// Checks that no signal reached the job of `a_job_whose_kill_cannot_be_recorded`, then removes
+/// the link and checks that the same kill ends the job in its first attempt.
+fn assert_no_signal_then_the_kill_ends_the_job(h: &Harness, id: &str, c: &Path, mark: &Path) {
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!c.join("termed").exists(), "no signal reached the job");
+    let s = h.status_json(id);
+    assert_eq!(s["state"], "running", "the job operates: {s}");
+    assert!(is_link(mark), "the link stays");
+    std::fs::remove_file(mark).unwrap();
+    h.ok(&["kill", id, "--signal", "TERM", "--grace", "30s"]);
+    assert_the_first_attempt_was_the_last(h, id, c, "killed", (Some(3), None), 125);
+    assert!(c.join("termed").exists(), "the second kill sent its signal");
+}
+
+/// A kill whose mark cannot be made is refused, names the cause and sends no signal: the signal
+/// went out, the job answered with the code 3, ended `failed` and started again (#328).
+#[test]
+fn a_kill_whose_mark_cannot_be_made_is_refused_and_sends_no_signal() {
+    let h = Harness::new("killnomark", ABORT_CONFIG);
+    let (id, c, mark) = a_job_whose_kill_cannot_be_recorded(&h);
+    let out = h.fairq(&["kill", &id, "--signal", "TERM", "--grace", "30s"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{}", kill_said(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(
+        stderr.contains(&format!(
+            "fairq could not record the kill of the job {id}, so it sent no signal"
+        )) && stderr.contains("killed-by-user"),
+        "the refusal names the job and the mark: {stderr}"
+    );
+    assert_no_signal_then_the_kill_ends_the_job(&h, &id, &c, &mark);
+}
+
+/// `fairq abort` names a job whose kill it could not record, and sends it no signal (#328).
+#[test]
+fn an_abort_names_a_job_whose_kill_it_could_not_record() {
+    let h = Harness::new("abortnomark", ABORT_CONFIG);
+    let (id, c, mark) = a_job_whose_kill_cannot_be_recorded(&h);
+    let out = h.fairq_within(
+        &["abort", "--all", "--json", "--grace", "30s"],
+        Duration::from_secs(60),
+    );
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let report: serde_json::Value = serde_json::from_str(&said).expect("the report of the abort");
+    assert_eq!(report["signalled"], serde_json::json!([]), "{said}");
+    assert_eq!(report["not_stopped"][0]["id"], id.as_str(), "{said}");
+    assert!(
+        report["not_stopped"][0]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("fairq could not record the kill")),
+        "{said}"
+    );
+    assert_no_signal_then_the_kill_ends_the_job(&h, &id, &c, &mark);
+}
+
+/// Ctrl-C on `fairq run` says why its job got no stop when the kill cannot be recorded (#328).
+#[test]
+fn fairq_run_says_why_its_job_got_no_stop_when_the_kill_cannot_be_recorded() {
+    let h = Harness::with_default_config("runnomark");
+    let (child, id) = h.run_bg(&["--", "sleep", "60"]);
+    h.until(
+        "the job of `fairq run` starts",
+        Duration::from_secs(30),
+        || h.has_started(&id) && h.status_json(&id)["pid"].as_i64().is_some(),
+    );
+    let mark = h.job_dir(&id).join("killed-by-user");
+    std::os::unix::fs::symlink(h.root.join("no-such-file"), &mark).unwrap();
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(h.state_of(&id), "running", "no signal reached the job");
+    std::fs::remove_file(&mark).unwrap();
+    h.ok(&["kill", &id, "--grace", "1s"]);
+    let out = wait_run(child, "a different command killed the job");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("fairq could not record the kill of the job {id}")),
+        "`fairq run` must say why the job got no stop: {err}"
+    );
+}
+
+/// A kill whose mark is made but gets no byte still ends the job `killed`: the readers test only
+/// that the mark is there (#328). A file size limit of 0 on the coordinator fails the byte.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_kill_whose_mark_gets_no_byte_still_ends_the_job() {
+    use std::os::unix::process::CommandExt;
+    let h = Harness::new("killmarkbyte", ABORT_CONFIG);
+    let mut cmd = h.command(&["daemon"]);
+    // The limit spares /dev/null; with SIGXFSZ ignored, a write past it gives EFBIG.
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut daemon = cmd.spawn().expect("fairq daemon did not start");
+    let pid = daemon.id() as i32;
+    Harness::poll_until("the coordinator answers", Duration::from_secs(30), || {
+        let out = h.command(&["info", "--no-start"]).output();
+        out.is_ok_and(|o| o.status.success())
+    });
+    assert_eq!(h.coordinator_pid(), pid, "the test's own coordinator");
+    let trap = format!(
+        "trap 'while [ ! -e {c}/go ]; do sleep 0.05; done; exit 3' TERM",
+        c = h.root.join("control").display()
+    );
+    let (id, c) = a_job_with_retries_whose_first_attempt_waits(&h, &trap);
+    let fsize = |new: *const libc::rlimit, old: *mut libc::rlimit| unsafe {
+        libc::prlimit(pid, libc::RLIMIT_FSIZE, new, old) == 0
+    };
+    let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+    assert!(fsize(std::ptr::null(), &mut old));
+    let zero = libc::rlimit { rlim_cur: 0, ..old };
+    assert!(fsize(&zero, std::ptr::null_mut()));
+    let out = h.fairq(&["kill", &id, "--signal", "TERM", "--grace", "30s"]);
+    assert!(fsize(&old, std::ptr::null_mut()));
+    let mark = std::fs::metadata(h.job_dir(&id).join("killed-by-user")).map(|m| m.len());
+    std::fs::write(c.join("go"), "").unwrap();
+    assert_eq!(mark.ok(), Some(0), "the mark has no byte");
+    assert_eq!(out.status.code(), Some(0), "{}", kill_said(&out));
+    assert_the_first_attempt_was_the_last(&h, &id, &c, "killed", (Some(3), None), 125);
+    daemon.kill().ok();
+    daemon.wait().ok();
 }

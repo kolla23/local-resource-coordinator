@@ -2,6 +2,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-13: qex kill checks the job's identity before its first signal, with reap's check for a leader that ended, and a second refusal for group members qex could not verify (issue #163).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-04: fairq kill takes the stages that wait, of every pipeline or fan-out that one request names, out of the queue first, under one lock, and then signals (issue #315).
+// Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill refuses, and sends no signal, when it cannot make its mark (issue #328).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -111,8 +112,8 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
     //
     // The mark goes to the disk first, because the supervisor can read the
     // record in the moment after the signal.
-    if let Ok(dir) = paths::job_dir(&id) {
-        crate::enforce::mark_user_kill(&dir);
+    if let Some(refusal) = record_the_kill(id) {
+        return refusal;
     }
 
     // The check sits directly before the signal: a pid in a record is not a name (#163).
@@ -174,6 +175,29 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
     }
 
     Response::Ok
+}
+
+/// Writes the mark of a kill, or gives the refusal: with no mark a job can end as `failed`, and
+/// `--retries` then starts again what a command stopped (#328).
+fn record_the_kill(id: uuid::Uuid) -> Option<Response> {
+    let made = paths::job_dir(&id)
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|dir| {
+            crate::enforce::mark_user_kill(&dir)
+                .map_err(|e| format!("{}: {e}", dir.join("killed-by-user").display()))
+        });
+    made.err().map(|why| {
+        log(&format!("job {id}: fairq could not record a kill: {why}"));
+        Response::error(
+            ErrorKind::Internal,
+            format!(
+                "fairq could not record the kill of the job {id}, so it sent no signal: {why}. \
+                 Without that record a job that answers the signal with an exit code ends as \
+                 `failed`, and `--retries` starts it again. Remove the cause and run the command \
+                 again."
+            ),
+        )
+    })
 }
 
 /// The test of both of kill's signals: the job's leader runs, leads its group and has the start
@@ -1105,6 +1129,7 @@ mod tests {
         job.status.state = JobState::Starting;
         job.status.pid = None;
         let id = job.status.id;
+        std::fs::create_dir_all(paths::job_dir(&id).unwrap()).unwrap();
         coord.state.lock().unwrap().jobs.insert(id, job);
 
         // The process that the job "starts": a child of this test, in its own
@@ -1175,6 +1200,7 @@ mod tests {
         job.status.state = JobState::Starting;
         job.status.pid = None;
         let id = job.status.id;
+        std::fs::create_dir_all(paths::job_dir(&id).unwrap()).unwrap();
         coord.state.lock().unwrap().jobs.insert(id, job);
 
         let mut child = std::process::Command::new("sleep")

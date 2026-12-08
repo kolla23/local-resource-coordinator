@@ -30,6 +30,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-03: fairq submit, run, rerun and submit --each-line name the job that may be in the queue after a lost answer and remove the id file of an earlier run, and no command says so of a request that did not go out (issues #302, #303 and #309).
 // Modified by the local-resource-coordinator fork, 2026-12-04: the report of a pipeline or a fan-out that stops no longer says that a kill can leave a job running (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-07: three notes on fairq run name the job that answers a stop with an exit code (issue #321).
+// Modified by the local-resource-coordinator fork, 2026-12-08: Ctrl-C on fairq run prints a refusal of its kill that is not about the state of the job (issue #328).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -6541,6 +6542,11 @@ fn stop_own_job(client: &mut Client, id: uuid::Uuid) -> bool {
             // response-fallback: the next turn of the loop reads the state and reports it
             _ => return false,
         },
+        // Every other refusal says why the job got no stop (#328): the reader pressed Ctrl-C.
+        Ok(Response::Error { message, .. }) => {
+            eprintln!("fairq: {message}");
+            return false;
+        }
         // response-fallback: the match below reads every other answer
         other => other,
     };

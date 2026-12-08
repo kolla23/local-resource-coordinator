@@ -13,6 +13,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-13: a debug-only pause before kill_what_the_job_left's check, for the tests, and group_has_no_process, recovery's probe (issue #162).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-07: a job that answers fairq kill with an exit code that is not 0 is killed and starts no new attempt (issue #321).
+// Modified by the local-resource-coordinator fork, 2026-12-08: the unit rows read the result of the mark (issue #328).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -2248,7 +2249,7 @@ mod tests {
     #[test]
     fn a_job_that_a_user_stopped_is_never_an_out_of_memory_kill() {
         let dir = job_dir("userkill");
-        crate::enforce::mark_user_kill(&dir);
+        crate::enforce::mark_user_kill(&dir).unwrap();
         assert_eq!(
             classify(&spec(), None, Some(libc::SIGKILL), false, &dir),
             JobState::Killed
@@ -2275,7 +2276,7 @@ mod tests {
         let dir = job_dir("unexplained");
 
         // A job that a command stopped needs no note: fairq knows the cause.
-        crate::enforce::mark_user_kill(&dir);
+        crate::enforce::mark_user_kill(&dir).unwrap();
         assert_eq!(
             unexplained_kill_note(JobState::Killed, Some(libc::SIGKILL), &dir),
             None

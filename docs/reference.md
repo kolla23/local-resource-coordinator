@@ -13,6 +13,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run, a fan-out that stops says which job may be in the queue, and a stage that did not go out is not in doubt (issues #302, #303 and #309). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-04: the report of a fan-out that stops no longer says that a kill can leave a job running (issue #315). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-07: a job that answers fairq kill with an exit code reports killed and starts no new attempt (issue #321). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill refuses when it cannot write its mark (issue #328). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -507,6 +508,8 @@ fairq status $ID --json      # the usage field gives max_rss and cpu_secs
 A job that you stopped reports `killed`, and never `oom`. A job that answers the
 signal with an exit code that is not 0 reports `killed` too: the record keeps the
 code, the wait gives 125, and a job with `--retries` starts no new attempt.
+When fairq cannot write the mark, it refuses the kill, sends no signal and says
+why.
 
 **macOS keeps no such count.** A `SIGKILL` that no fairq command sent gives the
 state `killed` and the code 125 there, and the record says that fairq could not
