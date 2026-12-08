@@ -5,6 +5,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-07: the note on clear_user_kill names the mark that a kill writes after fairq decided an attempt (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the mark of a kill gives the fault of its open to the caller (issue #328).
+// Modified by the local-resource-coordinator fork, 2026-12-08: the note on clear_user_kill names the first attempt, the one that deletes the mark (issue #329).
 //! This module reports a kill for memory. It applies no limit.
 //!
 //! fairq does not limit a job. A claim decides what STARTS and when, and a job
@@ -252,11 +253,9 @@ pub fn was_user_killed(job_dir: &Path) -> bool {
 
 /// Deletes that mark.
 ///
-/// The mark belongs to ONE attempt, in the same way as the out-of-memory
-/// record. A kill that read the pid of an attempt can write the mark only after
-/// fairq decided that attempt, and a mark that stayed would say that a command
-/// stopped the next attempt, which no command touched. The record would then
-/// lose the lesson of a kill for memory.
+/// Only the FIRST attempt of a job deletes it: no command can name its process
+/// yet. A later attempt reads the mark at its start and stops the job, because
+/// a kill between two attempts writes it there (#329).
 pub fn clear_user_kill(job_dir: &Path) {
     std::fs::remove_file(job_dir.join("killed-by-user")).ok();
 }

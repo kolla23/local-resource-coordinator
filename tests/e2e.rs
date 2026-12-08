@@ -67,6 +67,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-04: rows for a kill that leaves no stage of a group to start in a slot that it frees, for one group and for a group named after another job (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-07: rows for a kill that a job with --retries answers with an exit code, for the order of the tests in classify, and for the mark that an attempt finds at its start (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill whose mark cannot be made (issue #328).
+// Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill and an abort between two attempts (issue #329).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -3765,7 +3766,7 @@ fn assert_unconfirmed_reply(out: &Output, id: &str) {
 fn assert_signalled_reply(out: &Output) {
     assert!(
         out.status.code() == Some(0)
-            && String::from_utf8_lossy(&out.stdout).contains("received the signal"),
+            && String::from_utf8_lossy(&out.stdout).contains("received the kill"),
         "kill must signal the group; it exited {:?} and said: {}",
         out.status.code(),
         kill_said(out)
@@ -11625,7 +11626,7 @@ fn a_kill_of_a_group_leaves_no_stage_to_start_in_a_slot_that_it_frees() {
     );
     assert_eq!(stderr, "", "stdout: {stdout}");
     assert_eq!(
-        stdout.matches(" received the signal\n").count(),
+        stdout.matches(" received the kill\n").count(),
         1,
         "{stdout}"
     );
@@ -11871,7 +11872,7 @@ fn a_kill_of_a_group_leaves_no_stage_to_start_in_a_slot_that_an_earlier_name_fre
     );
     assert_eq!(stderr, "", "stdout: {stdout}");
     assert_eq!(
-        stdout.matches(" received the signal\n").count(),
+        stdout.matches(" received the kill\n").count(),
         1,
         "only the job gets a signal: {stdout}"
     );
@@ -19434,8 +19435,8 @@ fn a_retry_continues_while_the_queue_is_paused() {
         "a pause must still hold work that has not started"
     );
 
-    // Between attempts the record is `running` with no pid, so `fairq kill` can
-    // refuse. The job stops by itself when the retries run out.
+    // A cleanup: the kill stops the job in an attempt or between two. Its answer is not
+    // read, because the job can have stopped by itself.
     h.fairq(&["kill", &id, "--grace", "1s"]);
     h.ok(&["resume", "--all"]);
 }
@@ -19497,8 +19498,7 @@ fn a_retry_keeps_its_lock_until_the_job_stops() {
         "another job must wait for the lock that the retrying job still holds"
     );
 
-    // Do not kill. Between attempts the record is `running` with no pid, and
-    // `fairq kill` then says "starts now". The last attempt stops by itself.
+    // Do not kill: this row is about the lock, and the last attempt stops by itself.
     h.until("the retrying job stops", Duration::from_secs(45), || {
         h.state_of(&id) == "failed"
     });
@@ -22201,8 +22201,8 @@ fn a_kill_after_the_time_limit_fired_keeps_the_state_timeout() {
     assert_eq!(wait.status.code(), Some(125), "the wait: {s}");
 }
 
-/// A mark on the disk at the start of an attempt does not decide that attempt. No command writes
-/// one then, so the test writes it for a job that waits; the attempt ends as a kill for memory.
+/// A mark on the disk at the start of a FIRST attempt does not decide that attempt. No command
+/// writes one then, so the test writes it for a job that waits; it ends as a kill for memory.
 #[test]
 fn a_mark_that_an_attempt_finds_at_its_start_does_not_decide_that_attempt() {
     let h = Harness::new("stalemark", ABORT_CONFIG);
@@ -32264,4 +32264,149 @@ fn a_kill_whose_mark_gets_no_byte_still_ends_the_job() {
     assert_the_first_attempt_was_the_last(&h, &id, &c, "killed", (Some(3), None), 125);
     daemon.kill().ok();
     daemon.wait().ok();
+}
+
+// ---------------------------------------------------------------------------
+// A kill between two attempts (#329), and a kill whose mark cannot be made (#328)
+// ---------------------------------------------------------------------------
+
+/// Starts a `--retries 2` job that counts its attempts in `control/n`: the first ends with 3, a
+/// later one waits. Gives it once the record shows the pause, which lasts 60 s here: no pid.
+fn a_job_between_two_attempts(name: &str) -> (Harness, String, PathBuf) {
+    let mut h = Harness::new(name, ABORT_CONFIG);
+    h.extra_env
+        .push(("FAIRQ_TEST_RETRY_PAUSE_MS".into(), "60000".into()));
+    h.write_config(&format!(
+        "{ABORT_CONFIG}[hooks]\non_stop = [\"sh\", \"-c\", \"echo $FAIRQ_STATE >> {}\"]\n",
+        h.root.join("hook.txt").display()
+    ));
+    let c = h.root.join("control");
+    std::fs::create_dir_all(&c).unwrap();
+    let script = format!(
+        "n=$(cat {c}/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}/n; \
+         [ $n -eq 1 ] && exit 3; sleep 60",
+        c = c.display()
+    );
+    let id = h.submit(&[
+        "submit",
+        "--retries",
+        "2",
+        "--mem",
+        "128MB",
+        "--cpu",
+        "1",
+        "--",
+        "bash",
+        "-c",
+        &script,
+    ]);
+    h.until(
+        "the job is between two attempts",
+        Duration::from_secs(30),
+        || {
+            let s = h.status_json(&id);
+            s["state"] == "running" && s["pid"].is_null() && s["attempts"] == 1
+        },
+    );
+    (h, id, c)
+}
+
+/// Checks the job of `a_job_between_two_attempts` after a command stopped it in the pause: its
+/// supervisor ended, so no attempt can start, and the job ran one time.
+fn assert_the_job_stopped_before_its_next_attempt(
+    h: &Harness,
+    id: &str,
+    c: &Path,
+    was: &serde_json::Value,
+    seen: u64,
+) {
+    let sup = was["supervisor_pid"].as_i64().unwrap() as i32;
+    h.until(
+        "the supervisor of the job stops",
+        Duration::from_secs(30),
+        || Harness::stopped(sup),
+    );
+    assert_eq!(
+        std::fs::read_to_string(c.join("n")).unwrap().trim(),
+        "1",
+        "no new attempt may start"
+    );
+    let wait = h.fairq_within(&["wait", id, "--timeout", "30s"], Duration::from_secs(60));
+    let s = h.status_json(id);
+    assert_eq!(s["state"], "killed", "a command stopped the job: {s}");
+    assert_eq!(wait.status.code(), Some(125), "the wait: {s}");
+    assert_eq!(
+        (s["attempts"].as_i64(), s["retries_left"].as_i64()),
+        (Some(1), Some(2)),
+        "one attempt ran, and the credit of the attempt that did not start is given back: {s}"
+    );
+    assert_eq!(s["exit_code"], 3, "the code of the last attempt stays: {s}");
+    assert_eq!(
+        (&s["signal"], &s["started_at"]),
+        (&was["signal"], &was["started_at"]),
+        "the signal and the start of the attempt that failed stay: {s}"
+    );
+    assert!(
+        s["finished_at"].as_u64() >= Some(seen),
+        "the record holds the time of the stop, not before the row saw the pause: {s}"
+    );
+    // The words of the stop between two attempts: this path decided the end, and no signal.
+    assert!(
+        s["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("before the next attempt started")),
+        "the record says that a command stopped the job between two attempts: {s}"
+    );
+    h.until(
+        "the stop hook wrote its line",
+        Duration::from_secs(30),
+        || !h.hook_lines().is_empty(),
+    );
+    assert_eq!(h.hook_lines(), ["killed"], "one run of the stop hook");
+    assert_eq!(h.hook_origin(id), "supervisor", "the supervisor ran it");
+}
+
+/// `fairq kill` of one job between two attempts of `--retries` stops the job before the next
+/// attempt: the kill was refused with "starts now", and the job started again (#329).
+#[test]
+fn a_kill_between_two_attempts_stops_the_job_before_the_next_attempt() {
+    // The switch exists in a debug build only.
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch for the pause between two attempts");
+        return;
+    }
+    let (h, id, c) = a_job_between_two_attempts("killpause");
+    let was = h.status_json(&id);
+    let seen = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let out = h.fairq_within(&["kill", &id], Duration::from_secs(30));
+    assert_eq!(out.status.code(), Some(0), "{}", kill_said(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{id} received the kill\n")
+    );
+    assert_the_job_stopped_before_its_next_attempt(&h, &id, &c, &was, seen);
+}
+
+/// `fairq abort` stops a job between two attempts before the next attempt too (#329).
+#[test]
+fn an_abort_between_two_attempts_stops_the_job_before_the_next_attempt() {
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch for the pause between two attempts");
+        return;
+    }
+    let (h, id, c) = a_job_between_two_attempts("abortpause");
+    let was = h.status_json(&id);
+    let seen = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let out = h.fairq_within(
+        &["abort", "--all", "--json", "--grace", "1s"],
+        Duration::from_secs(60),
+    );
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    let report: serde_json::Value = serde_json::from_str(&said).expect("the report of the abort");
+    assert_eq!(
+        (&report["signalled"], &report["not_stopped"]),
+        (&serde_json::json!([id]), &serde_json::json!([])),
+        "{said}"
+    );
+    assert_the_job_stopped_before_its_next_attempt(&h, &id, &c, &was, seen);
 }

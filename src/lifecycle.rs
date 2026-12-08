@@ -3,6 +3,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-04: fairq kill takes the stages that wait, of every pipeline or fan-out that one request names, out of the queue first, under one lock, and then signals (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill refuses, and sends no signal, when it cannot make its mark (issue #328).
+// Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill of a job between two attempts writes its mark and waits for the stop (issue #329).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -49,7 +50,21 @@ pub fn parse_signal(s: &str) -> Result<i32, String> {
 /// fairq sends the first signal, waits for the grace time, then sends `KILL`.
 /// A job that handles `SIGTERM` can thus write its files before it stops.
 pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u64) -> Response {
-    let (pid, pid_start, pid_ns) = {
+    let deadline = std::time::Instant::now() + STARTING_WAIT;
+    kill_before(coord, id, signal, grace_secs, deadline, false)
+}
+
+/// `kill`, with the end of its wait for a job between two attempts (#329). `asked` is true once
+/// this request wrote the mark for such a job: its supervisor reads it before the next attempt.
+fn kill_before(
+    coord: &Arc<Coordinator>,
+    id: uuid::Uuid,
+    signal: i32,
+    grace_secs: u64,
+    deadline: std::time::Instant,
+    mut asked: bool,
+) -> Response {
+    let (pid, pid_start, pid_ns) = loop {
         let mut state = coord.state.lock().unwrap();
         // Read the status file first. The supervisor writes the process id
         // there, and this command needs that value to signal the job.
@@ -57,13 +72,7 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
         state.publish_changes();
         let job = match state.known(id) {
             Some(crate::daemon::Known::Live(job)) => job,
-            Some(crate::daemon::Known::Stopped(job)) => {
-                let s = job.row.state;
-                return Response::error(
-                    ErrorKind::WrongState,
-                    format!("the job {id} stopped. Its state is `{s}`."),
-                );
-            }
+            Some(crate::daemon::Known::Stopped(job)) => return stopped(id, job.row.state, asked),
             None => {
                 return Response::error(
                     ErrorKind::NoSuchJob,
@@ -79,28 +88,47 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
                     format!("the job {id} waits in the queue. Use `fairq cancel {id}`."),
                 )
             }
-            s if s.is_terminal() => {
-                return Response::error(
-                    ErrorKind::WrongState,
-                    format!("the job {id} stopped. Its state is `{s}`."),
-                )
-            }
+            s if s.is_terminal() => return stopped(id, s, asked),
             _ => {}
         }
 
         match job.status.pid {
-            Some(p) => (
-                p,
-                job.status.pid_start_token,
-                job.status.pid_ns.clone().zip(job.status.pid_ns_init_start),
-            ),
-            None => {
+            Some(p) => {
+                break (
+                    p,
+                    job.status.pid_start_token,
+                    job.status.pid_ns.clone().zip(job.status.pid_ns_init_start),
+                )
+            }
+            // The record of a first attempt counts no attempt before it holds a pid.
+            None if job.status.attempts == 0 => {
                 return Response::error(
                     ErrorKind::WrongState,
                     format!("the job {id} starts now. Try the command again."),
                 )
             }
+            None => {}
         }
+        drop(state);
+
+        // Between two attempts of `--retries` there is no process to signal (#329).
+        if !asked {
+            if let Some(refusal) = record_the_kill(id) {
+                return refusal;
+            }
+            asked = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Response::error(
+                ErrorKind::WrongState,
+                format!(
+                    "the job {id} is between two attempts, and it did not stop in the time \
+                     that fairq waits. fairq recorded the kill. Read `fairq status {id}`, and \
+                     run the command again if the job operates."
+                ),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
     };
 
     // Record the cause BEFORE the signal.
@@ -110,8 +138,8 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
     // cause, so a job that a person stopped must never take it: the reader who
     // sent this command knows the cause, and fairq must not give a different one.
     //
-    // The mark goes to the disk first, because the supervisor can read the
-    // record in the moment after the signal.
+    // The mark goes to the disk first: the supervisor can read it right after the signal.
+    // It is written again here after a wait, because an older supervisor deleted it (#329).
     if let Some(refusal) = record_the_kill(id) {
         return refusal;
     }
@@ -119,6 +147,10 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
     // The check sits directly before the signal: a pid in a record is not a name (#163).
     let pid_ns = pid_ns.as_ref().map(|(ns, init)| (ns.as_str(), *init));
     if let Some(refusal) = refusal_before_the_first_signal(id, pid, pid_start, pid_ns) {
+        // After this kill's mark, the record says how an attempt that ended did end (#329).
+        if asked && !the_leader_left_its_group(pid, pid_start) && wait_a_turn(deadline) {
+            return kill_before(coord, id, signal, grace_secs, deadline, true);
+        }
         return refusal;
     }
 
@@ -131,6 +163,9 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
             // There is no process in that group. The job stopped in the moment
             // before this command. Report that result. A message that says
             // "the job received the signal" would be false.
+            if asked && wait_a_turn(deadline) {
+                return kill_before(coord, id, signal, grace_secs, deadline, true);
+            }
             return no_process(id);
         }
         return Response::error(
@@ -175,6 +210,26 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
     }
 
     Response::Ok
+}
+
+/// Waits one turn of kill's poll. Says no, at once, when the time of the kill ended.
+fn wait_a_turn(deadline: std::time::Instant) -> bool {
+    if std::time::Instant::now() >= deadline {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    true
+}
+
+/// The answer for a job that stopped: after a kill between two attempts, `killed` is `ok`.
+fn stopped(id: uuid::Uuid, s: JobState, asked: bool) -> Response {
+    if asked && s == JobState::Killed {
+        return Response::Ok;
+    }
+    Response::error(
+        ErrorKind::WrongState,
+        format!("the job {id} stopped. Its state is `{s}`."),
+    )
 }
 
 /// Writes the mark of a kill, or gives the refusal: with no mark a job can end as `failed`, and
@@ -715,7 +770,7 @@ const CRASH_AFTER_PLAN: &str = "FAIRQ_TEST_CRASH_AFTER_ABORT_PLAN";
 /// The scheduler took such a job out of the queue before the abort, so the
 /// abort must signal it, and the signal needs the pid that the supervisor
 /// writes a moment after the fork. A job that has no pid after this time is
-/// reported, with the command that stops it.
+/// reported. A kill of a job between two attempts waits this long for its stop.
 const STARTING_WAIT: Duration = Duration::from_secs(5);
 
 /// Tests if a job left the queue and has no process yet.
@@ -741,9 +796,16 @@ fn signal_each<T>(
     loop {
         let mut later = Vec::new();
         for (id, with) in pending {
-            let answer = kill(coord, id, signal, grace_secs);
-            let refused = matches!(answer, Response::Error { .. });
-            if refused && starts_now(coord, id) && std::time::Instant::now() < deadline {
+            let answer = kill_before(coord, id, signal, grace_secs, deadline, false);
+            // Only a job with no pid yet is asked again: a fault of fairq is the answer (#328).
+            let no_pid = matches!(
+                answer,
+                Response::Error {
+                    kind: ErrorKind::WrongState,
+                    ..
+                }
+            );
+            if no_pid && starts_now(coord, id) && std::time::Instant::now() < deadline {
                 later.push((id, with));
             } else {
                 answers.push((id, with, answer));
@@ -983,6 +1045,7 @@ pub fn kill_many(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn queued_job(boot: Option<&str>, chain: Vec<crate::job::Ancestor>) -> crate::daemon::Job {
         let spec = crate::spec::JobSpec {
@@ -1233,6 +1296,189 @@ mod tests {
             !status.success(),
             "the signal must reach the process of the stage: {status:?}"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Makes a coordinator that holds one job with no pid and a folder: the state and the count of
+    /// attempts given. Gives the folder of the job too.
+    fn a_job_with_no_pid(
+        state: JobState,
+        attempts: u32,
+    ) -> (Arc<Coordinator>, uuid::Uuid, PathBuf) {
+        let coord = Arc::new(Coordinator::new(
+            crate::config::Config::default(),
+            0,
+            crate::config::LookClocks::now(),
+        ));
+        let mut job = queued_job(Some("boot"), chain());
+        job.status.state = state;
+        job.status.pid = None;
+        job.status.attempts = attempts;
+        let id = job.status.id;
+        let folder = paths::job_dir(&id).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        coord.state.lock().unwrap().jobs.insert(id, job);
+        (coord, id, folder)
+    }
+
+    /// A kill between two attempts that arrives after the supervisor read the mark signals the
+    /// attempt that started. The test makes that state: no race holds the window open.
+    #[test]
+    fn a_kill_between_two_attempts_signals_an_attempt_that_started() {
+        use std::os::unix::process::CommandExt;
+
+        let (_lock, _var, dir) = isolated_state();
+        let (coord, id, folder) = a_job_with_no_pid(JobState::Running, 1);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("the test cannot start sleep");
+        let pid = child.id() as i32;
+        let late = Arc::clone(&coord);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let mut state = late.state.lock().unwrap();
+            state.jobs.get_mut(&id).unwrap().status.pid = Some(pid);
+        });
+
+        let answer = kill(&coord, id, libc::SIGTERM, 0);
+        writer.join().unwrap();
+
+        assert!(matches!(answer, Response::Ok), "{answer:?}");
+        assert!(crate::enforce::was_user_killed(&folder));
+        let status = child.wait().expect("the test cannot reap its child");
+        assert!(
+            !status.success(),
+            "the signal reaches the attempt: {status:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A kill between two attempts answers `ok` when the record says `killed` after its mark.
+    #[test]
+    fn a_kill_between_two_attempts_answers_ok_when_the_job_stops() {
+        let (_lock, _var, dir) = isolated_state();
+        let (coord, id, folder) = a_job_with_no_pid(JobState::Running, 1);
+        let mut stopped = coord.state.lock().unwrap().jobs[&id].status.clone();
+        stopped.state = JobState::Killed;
+        let record = folder.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                crate::enforce::was_user_killed(&record),
+                "the mark came first"
+            );
+            job::write_status(&record, &stopped).unwrap();
+        });
+
+        let answer = kill(&coord, id, libc::SIGTERM, 0);
+        writer.join().unwrap();
+
+        assert!(matches!(answer, Response::Ok), "{answer:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A kill between two attempts that cannot make its mark is refused at once, and a kill
+    /// whose wait ends says that it recorded the kill.
+    #[test]
+    fn a_kill_between_two_attempts_names_a_mark_it_cannot_make_and_a_wait_that_ended() {
+        let (_lock, _var, dir) = isolated_state();
+        let (coord, id, folder) = a_job_with_no_pid(JobState::Running, 1);
+
+        std::fs::remove_dir(&folder).unwrap();
+        let answer = kill(&coord, id, libc::SIGTERM, 0);
+        assert!(
+            matches!(&answer, Response::Error { message, kind: ErrorKind::Internal }
+                if message.contains("could not record the kill")),
+            "{answer:?}"
+        );
+
+        std::fs::create_dir_all(&folder).unwrap();
+        let answer = kill_before(
+            &coord,
+            id,
+            libc::SIGTERM,
+            0,
+            std::time::Instant::now(),
+            false,
+        );
+        assert!(
+            matches!(&answer, Response::Error { message, kind: ErrorKind::WrongState }
+                if message.contains("is between two attempts")),
+            "{answer:?}"
+        );
+        assert!(crate::enforce::was_user_killed(&folder), "the mark is made");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A kill that wrote its mark between two attempts, then saw the pid of an attempt that ended
+    /// under it, answers from the ending in the record and not with "has no process".
+    #[test]
+    fn a_kill_between_two_attempts_reads_the_ending_of_an_attempt_that_ended_under_it() {
+        let (_lock, _var, dir) = isolated_state();
+        let (coord, id, folder) = a_job_with_no_pid(JobState::Running, 1);
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("the test cannot start true");
+        let gone = child.id() as i32;
+        child.wait().expect("the test cannot reap its child");
+        let mut ended = coord.state.lock().unwrap().jobs[&id].status.clone();
+        ended.state = JobState::Killed;
+        let late = Arc::clone(&coord);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            {
+                let mut state = late.state.lock().unwrap();
+                let status = &mut state.jobs.get_mut(&id).unwrap().status;
+                // A start that no process has: a reused number is never taken for the job.
+                (status.pid, status.pid_start_token) = (Some(gone), Some(1));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            job::write_status(&folder, &ended).unwrap();
+        });
+
+        let answer = kill(&coord, id, libc::SIGTERM, 0);
+        writer.join().unwrap();
+
+        assert!(matches!(answer, Response::Ok), "{answer:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A kill of one job that starts its FIRST attempt keeps its refusal: at once, with no mark.
+    #[test]
+    fn a_kill_of_a_job_that_starts_its_first_attempt_is_refused_at_once() {
+        let (_lock, _var, dir) = isolated_state();
+        let (coord, id, folder) = a_job_with_no_pid(JobState::Starting, 0);
+
+        let asked = std::time::Instant::now();
+        let answer = kill(&coord, id, libc::SIGTERM, 0);
+
+        let text = format!("the job {id} starts now. Try the command again.");
+        assert!(
+            matches!(&answer, Response::Error { message, kind: ErrorKind::WrongState }
+                if *message == text),
+            "{answer:?}"
+        );
+        assert!(asked.elapsed() < Duration::from_secs(1), "no wait");
+        assert!(!crate::enforce::was_user_killed(&folder), "no mark");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A kill of a group gives the fault of a mark as its answer at once: it asks again only a
+    /// job that has no pid yet.
+    #[test]
+    fn a_kill_of_a_group_does_not_ask_again_after_a_mark_it_cannot_make() {
+        let (_lock, _var, dir) = isolated_state();
+        let (coord, id, folder) = a_job_with_no_pid(JobState::Running, 1);
+        std::fs::remove_dir(&folder).unwrap();
+
+        let asked = std::time::Instant::now();
+        let lines = kill_many(&coord, &[(&[id][..], true)], libc::SIGTERM, 0);
+
+        let line = &lines[0][0];
+        assert_eq!(line.kind, Some(ErrorKind::Internal), "{line:?}");
+        assert!(asked.elapsed() < Duration::from_secs(2), "no second turn");
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -31,6 +31,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-04: the report of a pipeline or a fan-out that stops no longer says that a kill can leave a job running (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-07: three notes on fairq run name the job that answers a stop with an exit code (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: Ctrl-C on fairq run prints a refusal of its kill that is not about the state of the job (issue #328).
+// Modified by the local-resource-coordinator fork, 2026-12-08: a kill that worked says `received the kill`, also true for a job stopped between two attempts (issue #329).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -3256,7 +3257,7 @@ pub fn kill(args: cli::KillArgs) -> Result<i32> {
                     grace_secs: grace,
                 })? {
                     Response::Ok => {
-                        println!("{id} received the signal");
+                        println!("{id} received the kill");
                         continue;
                     }
                     // response-fallback: the code below reports every other answer
@@ -3462,7 +3463,7 @@ pub fn abort(args: cli::AbortArgs) -> Result<i32> {
         println!("signalled: no job of the scope operated");
     } else {
         println!(
-            "signalled: {} received TERM; fairq sends KILL after {}s to each one that continues",
+            "signalled: {} received the kill; fairq sends KILL after {}s to each that continues",
             count_of(signalled.len(), "job"),
             grace
         );
@@ -3620,7 +3621,7 @@ fn report_stop_many(response: Response, worst: &mut i32) -> Result<()> {
                     0
                 }
                 "signalled" => {
-                    println!("{id} received the signal");
+                    println!("{id} received the kill");
                     0
                 }
                 // A refusal, and also a word of a later coordinator that this

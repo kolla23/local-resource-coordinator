@@ -4,6 +4,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-19: fairq top passes on the coordinator's text when it refuses the query or the job list (issue #212).
 // Modified by the local-resource-coordinator fork, 2026-11-19: fairq top passes on why the coordinator refused the info request, and --once gives 124 for a time limit only (issues #213, #218 and #219).
 // Modified by the local-resource-coordinator fork, 2026-11-22: each fallback on a coordinator's answer says why it is right (issue #238).
+// Modified by the local-resource-coordinator fork, 2026-12-08: a kill that worked says `received the kill`, also true for a job stopped between two attempts (issue #329).
 //! This module holds the `fairq top` command.
 //!
 //! The command shows the queue and refreshes it. For each job it shows the
@@ -1291,7 +1292,7 @@ fn act_stop(id: uuid::Uuid) -> String {
                 signal: STOP_SIGNAL,
                 grace_secs: STOP_GRACE_SECS,
             }) {
-                Ok(Response::Ok) => format!("{short} received the signal"),
+                Ok(Response::Ok) => format!("{short} received the kill"),
                 Ok(Response::Error { message, .. }) => message,
                 Ok(_) => "the coordinator refused the request".into(),
                 Err(e) => format!("{e:#}"),
