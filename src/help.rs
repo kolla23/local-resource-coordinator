@@ -9,6 +9,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-01: fairq pipeline names its group and the stages that the coordinator took, on stderr, when the coordinator leaves or refuses a stage part of the way, and removes the id file of an earlier run (issue #295).
 // Modified by the local-resource-coordinator fork, 2026-12-03: the pages say what a submit with no answer leaves, for one job and for a fan-out (issues #302 and #303).
 // Modified by the local-resource-coordinator fork, 2026-12-07: the state killed names the job that answers a kill with an exit code, and that no new attempt starts (issue #321).
+// Modified by the local-resource-coordinator fork, 2026-12-08: the state killed and FAIRQ_EXIT_CODE name the code of a job that a kill stopped between two attempts (issue #329).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -1015,9 +1016,11 @@ control character in them with a space.
 
 FAIRQ_EXIT_CODE is the code of the JOB. It is empty for a job that gave no code
 of its own. A job that answers `fairq kill` with an exit code that is not 0
-keeps that code here, and its state is `killed`. Read FAIRQ_STATE first: it
-holds the same word that `fairq status` prints. Run `fairq help exit-codes` for the
-codes of the commands.
+keeps that code here, and its state is `killed`. A job that a kill stopped
+between two attempts keeps the code of the attempt that failed, and FAIRQ_SIGNAL
+holds the signal of that attempt, if a signal ended it. Read FAIRQ_STATE
+first: it holds the same word that `fairq status` prints. Run
+`fairq help exit-codes` for the codes of the commands.
 
 `on_stop_states` selects the jobs that give a message. The default list holds
 each state of a job that ran, and `expired`: a job that gave up waiting never
@@ -1480,6 +1483,8 @@ fairq job states
     killed      the command `fairq kill` stopped the job, and no new attempt
                 starts. A job that answers the signal with an exit code that
                 is not 0 has this state too, and the record keeps the code.
+                A job that a kill stopped between two attempts keeps the code
+                of the attempt that failed.
     timeout     the job used more time than its `--timeout` value.
     expired     the job waited more time than its `--max-queue-time` value,
                 so it never started. There is no output and no exit code.

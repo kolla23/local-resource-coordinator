@@ -13,6 +13,8 @@
 // Modified by the local-resource-coordinator fork, 2026-11-13: a debug-only pause before kill_what_the_job_left's check, for the tests, and group_has_no_process, recovery's probe (issue #162).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-07: a job that answers fairq kill with an exit code that is not 0 is killed and starts no new attempt (issue #321).
+// Modified by the local-resource-coordinator fork, 2026-12-08: the unit rows read the result of the mark (issue #328).
+// Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts ends the pause, and the job stops before the next attempt (issue #329).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -601,17 +603,14 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     status.supervisor_start_token = sys::process_start_token(std::process::id() as i32);
     job::write_status(&dir, &status).context("writing the job status")?;
 
-    // Delete the marks of the attempt before this one.
-    //
-    // Each mark says what stopped ONE attempt. This point is safe for both: the
-    // job has no process id yet, so `fairq kill` refuses the job and can write no
-    // mark, and no job process operates that the kernel can stop.
-    //
-    // Without this step, the mark of a kill that read the pid of an attempt and
-    // wrote the mark only after fairq decided that attempt stays for the next
-    // one. An attempt that the kernel stopped for memory then says that a command
-    // stopped it, and the lesson of the kill for memory goes away.
-    crate::enforce::clear_user_kill(&dir);
+    // A first attempt deletes the mark of a kill: no command can name its process yet. A later
+    // attempt reads it instead, and never deletes it: a kill between two attempts writes it.
+    if status.attempts == 0 {
+        crate::enforce::clear_user_kill(&dir);
+    } else if crate::enforce::was_user_killed(&dir) {
+        // A kill between two attempts wrote the mark (#329): no new attempt starts.
+        return stop_before_the_next_attempt(id, &dir, status);
+    }
     crate::enforce::clear_oom(&dir);
 
     // Keep what an earlier attempt of this job removed from the output. The
@@ -1147,7 +1146,7 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
         ));
         // Give the machine a moment. A task that fails at once, such as a
         // network that is not ready, needs the time more than the CPU.
-        std::thread::sleep(Duration::from_secs(1));
+        pause_between_two_attempts(&dir);
         // The job already started. A pause stops new work; it does not stop
         // this one. The locks stay with this job until the last attempt ends.
         return main(id);
@@ -1173,6 +1172,50 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     crate::hook::fire(crate::hook::Origin::Supervisor, &dir, &status);
 
     Ok(code.unwrap_or(0))
+}
+
+/// Sets the pause between two attempts, in milliseconds. **This variable exists for the tests of
+/// fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const RETRY_PAUSE: &str = "FAIRQ_TEST_RETRY_PAUSE_MS";
+
+/// Waits between two attempts. The mark of a kill ends the wait: the next start reads it (#329).
+fn pause_between_two_attempts(dir: &std::path::Path) {
+    #[allow(unused_mut)]
+    let mut pause = Duration::from_secs(1);
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(RETRY_PAUSE)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        pause = Duration::from_millis(ms);
+    }
+    let end = std::time::Instant::now() + pause;
+    while std::time::Instant::now() < end && !crate::enforce::was_user_killed(dir) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Ends a job that a command stopped between two attempts: the state `killed`, the exit code of
+/// the last attempt, and the `--retries` credit of the attempt that did not start given back.
+fn stop_before_the_next_attempt(
+    id: uuid::Uuid,
+    dir: &std::path::Path,
+    mut status: JobStatus,
+) -> Result<i32> {
+    status.state = JobState::Killed;
+    status.finished_at = Some(sys::now_secs());
+    status.retries_left += 1;
+    status.error = Some(format!(
+        "attempt {} failed, and a command stopped the job before the next attempt started",
+        status.attempts
+    ));
+    job::write_status(dir, &status)?;
+    log(&format!(
+        "job {id}: a command stopped the job between two attempts; no new attempt starts"
+    ));
+    crate::hook::fire(crate::hook::Origin::Supervisor, dir, &status);
+    Ok(status.exit_code.unwrap_or(1))
 }
 
 /// The words that a reader needs after the supervisor could not start the job.
@@ -2248,7 +2291,7 @@ mod tests {
     #[test]
     fn a_job_that_a_user_stopped_is_never_an_out_of_memory_kill() {
         let dir = job_dir("userkill");
-        crate::enforce::mark_user_kill(&dir);
+        crate::enforce::mark_user_kill(&dir).unwrap();
         assert_eq!(
             classify(&spec(), None, Some(libc::SIGKILL), false, &dir),
             JobState::Killed
@@ -2275,7 +2318,7 @@ mod tests {
         let dir = job_dir("unexplained");
 
         // A job that a command stopped needs no note: fairq knows the cause.
-        crate::enforce::mark_user_kill(&dir);
+        crate::enforce::mark_user_kill(&dir).unwrap();
         assert_eq!(
             unexplained_kill_note(JobState::Killed, Some(libc::SIGKILL), &dir),
             None
