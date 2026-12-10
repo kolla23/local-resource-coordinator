@@ -11925,6 +11925,28 @@ fn a_kill_of_fairq_run_whose_cancel_cannot_be_written_leaves_the_job_in_the_queu
     assert_eq!(h.status_json(&id)["error"], serde_json::Value::Null);
 }
 
+/// Ctrl-C on `fairq run` says why its job stays in the queue when the cancel cannot be written
+/// (#322), and the command waits on: the job can still start.
+#[test]
+fn fairq_run_says_why_its_job_stays_in_the_queue_when_the_cancel_cannot_be_written() {
+    let h = Harness::new("runctrlcunwritable", ABORT_CONFIG);
+    let (child, id, said) = a_fairq_run_that_owns_a_job_that_waits(&h);
+
+    let dir = h.job_dir(&id);
+    make_the_record_unwritable(&dir);
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    h.until(
+        "fairq run names the refusal",
+        Duration::from_secs(30),
+        || said.lock().unwrap().contains(&stays_in_the_queue(&id)),
+    );
+    put_the_record_back(&dir);
+    assert_eq!(h.state_of(&id), "queued", "the job stays in the queue");
+    h.ok(&["cancel", &id]);
+    let out = wait_run(child, "a different command removed the job");
+    assert_eq!(out.status.code(), Some(125), "{}", said.lock().unwrap());
+}
+
 /// `fairq kill $GROUP $ID` gives each text its own rule in one request: the stages of the group
 /// leave the queue, and the ONE job that waits still gets the refusal that names `fairq cancel`.
 #[test]
