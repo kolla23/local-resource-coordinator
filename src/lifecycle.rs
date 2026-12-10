@@ -4,6 +4,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-04: fairq kill takes the stages that wait, of every pipeline or fan-out that one request names, out of the queue first, under one lock, and then signals (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill refuses, and sends no signal, when it cannot make its mark (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill of a job between two attempts writes its mark and waits for the stop (issue #329).
+// Modified by the local-resource-coordinator fork, 2026-12-09: the cancel step takes the reason of the record and is shared with fairq cancel, with the refusal for a record that fairq could not write (issue #322).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -704,7 +705,7 @@ pub fn plan_abort(
                 // abort. The page cache survives the death of the
                 // coordinator, which is the death that this write protects
                 // against.
-                match cancel_under_the_lock(job, now) {
+                match cancel_under_the_lock(job, now, None) {
                     Ok(()) => cancelled.push((job.status.id, job.status.clone())),
                     Err(why) => {
                         log(&format!(
@@ -744,18 +745,33 @@ pub fn plan_abort(
 
 /// Cancels one job that waits, under the lock: the record goes to the disk first, as `plan_abort`
 /// says. The caller takes the id out of the queue.
-fn cancel_under_the_lock(job: &mut crate::daemon::Job, now: u64) -> Result<(), String> {
+pub fn cancel_under_the_lock(
+    job: &mut crate::daemon::Job,
+    now: u64,
+    reason: Option<String>,
+) -> Result<(), String> {
     let mut next = job.status.clone();
     next.state = JobState::Cancelled;
     next.finished_at = Some(now);
     next.blocked_reason = None;
-    // A cancel that a person asked for leaves no error text. See
+    // A cancel that a person asked for leaves no error text (`None`). See
     // `cancel_queued` in the daemon module.
-    next.error = None;
+    next.error = reason;
     let dir = paths::job_dir(&job.status.id).map_err(|e| e.to_string())?;
     job::write_status_unsynced(&dir, &next).map_err(|e| format!("{e:#}"))?;
     job.status = next.into();
     Ok(())
+}
+
+/// The refusal for a cancel whose record did not reach the disk (#315, #322).
+pub fn not_written(id: uuid::Uuid, why: &str) -> Response {
+    Response::error(
+        ErrorKind::Internal,
+        format!(
+            "fairq could not write the record of the job {id}, so the job stays in the queue: \
+             {why}"
+        ),
+    )
 }
 
 /// Names the variable that makes the coordinator stop after the lock section
@@ -953,21 +969,12 @@ pub fn kill_many(
                 let stopped = matches!(state.known(id), Some(crate::daemon::Known::Stopped(_)));
                 let (done, answer) = match state.jobs.get_mut(&id) {
                     Some(job) if job.status.state == JobState::Queued => {
-                        match cancel_under_the_lock(job, now) {
+                        match cancel_under_the_lock(job, now, None) {
                             Ok(()) => {
                                 left.push((id, job.status.clone()));
                                 ("left-the-queue", Response::Ok)
                             }
-                            Err(why) => (
-                                "refused",
-                                Response::error(
-                                    ErrorKind::Internal,
-                                    format!(
-                                        "fairq could not write the record of the job {id}, so \
-                                         the job stays in the queue: {why}"
-                                    ),
-                                ),
-                            ),
+                            Err(why) => ("refused", not_written(id, &why)),
                         }
                     }
                     Some(job) if job.status.state.is_terminal() => {

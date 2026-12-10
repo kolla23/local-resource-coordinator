@@ -68,6 +68,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-07: rows for a kill that a job with --retries answers with an exit code, for the order of the tests in classify, and for the mark that an attempt finds at its start (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill whose mark cannot be made (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill and an abort between two attempts (issue #329).
+// Modified by the local-resource-coordinator fork, 2026-12-09: rows for a cancel whose record cannot be written (issue #322).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -11725,6 +11726,203 @@ fn a_kill_of_a_group_names_a_stage_whose_cancel_did_not_reach_the_disk() {
     let text = std::fs::read_to_string(dir.join("status.json")).unwrap();
     let record: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(record["state"], "queued", "the disk agrees with the memory");
+}
+
+/// Puts a directory where the record of a job is: nobody can rename a file over a directory, so
+/// no write of the record works (root writes past a mode of 0, issue #84).
+fn make_the_record_unwritable(dir: &Path) {
+    std::fs::rename(dir.join("status.json"), dir.join("status.json.saved")).unwrap();
+    std::fs::create_dir_all(dir.join("status.json/in-the-way")).unwrap();
+}
+
+/// Puts back the record that `make_the_record_unwritable` moved away.
+fn put_the_record_back(dir: &Path) {
+    std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+    std::fs::rename(dir.join("status.json.saved"), dir.join("status.json")).unwrap();
+}
+
+/// The sentence of a cancel whose record did not reach the disk (#315, #322).
+fn stays_in_the_queue(id: &str) -> String {
+    format!("fairq could not write the record of the job {id}, so the job stays in the queue")
+}
+
+/// `fairq cancel $ID` refuses when the record cannot be written, and the job stays in the queue
+/// (#322): a done over a record that says `queued` lets the next coordinator start the job.
+#[test]
+fn a_cancel_whose_record_cannot_be_written_leaves_the_job_in_the_queue() {
+    let h = Harness::new("cancelunwritable", ABORT_CONFIG);
+    let mark = h.root.join("hook.txt");
+    h.write_config(&format!(
+        "{ABORT_CONFIG}[hooks]\non_stop_states = [\"cancelled\", \"completed\"]\n\
+         on_stop = [\"sh\", \"-c\", \"echo $FAIRQ_STATE >> {}\"]\n",
+        mark.display()
+    ));
+    h.ok(&["pause", "queue"]);
+    let id = h.submit(&["submit", "--cpu", "1", "--mem", "64MB", "--", "true"]);
+
+    let dir = h.job_dir(&id);
+    make_the_record_unwritable(&dir);
+    let out = h.fairq(&["cancel", &id]);
+    put_the_record_back(&dir);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(stderr.contains(&stays_in_the_queue(&id)), "{stderr}");
+    assert_eq!(h.state_of(&id), "queued");
+
+    // The job is still in the queue: it starts at the resume, and the one hook is that of its end.
+    h.ok(&["resume", "queue", "--all"]);
+    h.until("the job that stayed runs", Duration::from_secs(30), || {
+        h.state_of(&id) == "completed"
+    });
+    h.until("the stop hook ran", Duration::from_secs(30), || {
+        !h.hook_lines().is_empty()
+    });
+    assert_eq!(h.hook_lines(), ["completed"], "no hook for the cancel");
+}
+
+/// Submits a pipeline of two stages to a paused queue and makes the record of the second one
+/// unwritable. Gives the group, the two ids and the directory to put the record back in.
+fn a_group_with_a_stage_whose_record_cannot_be_written(
+    h: &Harness,
+) -> (String, String, String, PathBuf) {
+    h.ok(&["pause", "queue"]);
+    let pipeline = h.root.join("two.toml");
+    std::fs::write(
+        &pipeline,
+        "[[jobs]]\nname = \"fine\"\ncommand = [\"true\"]\n\n\
+         [[jobs]]\nname = \"unwritable\"\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    let group = h.ok(&["pipeline", pipeline.to_str().unwrap()]);
+    let text = h.ok(&["list", "--group", &group, "--json"]);
+    let jobs: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    let id_of = |name: &str| -> String {
+        let job = jobs.iter().find(|j| j["name"] == name).unwrap();
+        job["id"].as_str().unwrap().to_string()
+    };
+    let (fine, unwritable) = (id_of("fine"), id_of("unwritable"));
+    let dir = h.job_dir(&unwritable);
+    make_the_record_unwritable(&dir);
+    (group, fine, unwritable, dir)
+}
+
+/// `fairq cancel $GROUP` names a stage whose cancel did not reach the disk, leaves it in the queue
+/// and gives 1, as `fairq kill $GROUP` does since #315 (#322). The same command then cancels it.
+#[test]
+fn a_cancel_of_a_group_names_a_stage_whose_cancel_did_not_reach_the_disk() {
+    let h = Harness::new("cancelgroupunwritable", ABORT_CONFIG);
+    let (group, fine, unwritable, dir) = a_group_with_a_stage_whose_record_cannot_be_written(&h);
+    let out = h.fairq(&["cancel", &group]);
+    put_the_record_back(&dir);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&stays_in_the_queue(&unwritable)),
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{fine} left the queue\n")
+    );
+    assert_eq!(h.state_of(&fine), "cancelled");
+    assert_eq!(h.state_of(&unwritable), "queued");
+
+    let again = h.fairq(&["cancel", &group]);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert_eq!(again.status.code(), Some(0), "stderr: {stderr}");
+    // The walk sorts the stages by a clock reading, which once swapped them: a base fault.
+    let stdout = String::from_utf8_lossy(&again.stdout);
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    lines.sort_unstable_by_key(|line| !line.starts_with(fine.as_str()));
+    let want = format!("{fine} already stopped\n{unwritable} left the queue");
+    assert_eq!(lines.join("\n"), want, "{stdout}");
+    let text = std::fs::read_to_string(dir.join("status.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(record["state"], "cancelled", "the record on the disk");
+}
+
+/// One request that names a stage, its group and the stage again reads the stage three times, and
+/// a stage whose record cannot be written is refused each time (#322): no turn finds it stopped.
+#[test]
+fn a_cancel_that_names_a_stage_twice_and_its_group_refuses_it_each_time() {
+    let h = Harness::new("canceltwiceunwritable", ABORT_CONFIG);
+    let (group, fine, unwritable, dir) = a_group_with_a_stage_whose_record_cannot_be_written(&h);
+    let out = h.fairq(&["cancel", &unwritable, &group, &unwritable]);
+    put_the_record_back(&dir);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(
+        stderr.matches(&stays_in_the_queue(&unwritable)).count(),
+        3,
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 3, "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{fine} left the queue\n")
+    );
+    assert_eq!(h.state_of(&unwritable), "queued");
+}
+
+/// Starts `fairq run` on a paused queue and waits until it says why its job waits. Gives the
+/// command, the id of its job, and its stderr as it arrives.
+fn a_fairq_run_that_owns_a_job_that_waits(
+    h: &Harness,
+) -> (std::process::Child, String, Arc<std::sync::Mutex<String>>) {
+    use std::io::Read as _;
+    // The reason of the job comes after the command catches signals and owns its job. The id
+    // file, and the notice of the submit about the pause, come before both.
+    h.ok(&["pause", "queue"]);
+    let (mut child, id) = h.run_bg(&["--cpu", "1", "--mem", "64MB", "--", "true"]);
+    let mut pipe = child
+        .stderr
+        .take()
+        .expect("the stderr of fairq run is a pipe");
+    let said = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = Arc::clone(&said);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let piece = String::from_utf8_lossy(&buf[..n]).to_string();
+            sink.lock().unwrap().push_str(&piece);
+        }
+    });
+    h.until(
+        "fairq run says why its job waits",
+        Duration::from_secs(30),
+        || said.lock().unwrap().contains("so fairq starts no job"),
+    );
+    (child, id, said)
+}
+
+/// A `fairq run` that a signal stops while the record of its job cannot be written leaves the job
+/// in the queue, and the log of the coordinator says so: nobody reads an answer there (#322).
+#[test]
+fn a_kill_of_fairq_run_whose_cancel_cannot_be_written_leaves_the_job_in_the_queue() {
+    let h = Harness::new("runkillunwritable", ABORT_CONFIG);
+    let (mut child, id, _) = a_fairq_run_that_owns_a_job_that_waits(&h);
+
+    let dir = h.job_dir(&id);
+    make_the_record_unwritable(&dir);
+    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    child.wait().unwrap();
+    let log = h.root.join("state/fairq/run/daemon.log");
+    let said = format!("the command that owns the job {id} stopped, and fairq could not write");
+    h.until("the log names the cancel", Duration::from_secs(30), || {
+        std::fs::read_to_string(&log).is_ok_and(|text| text.contains(&said))
+    });
+    put_the_record_back(&dir);
+
+    assert_eq!(h.state_of(&id), "queued");
+    assert_eq!(h.ok(&["cancel", &id]), format!("{id} left the queue"));
+    assert_eq!(h.status_json(&id)["error"], serde_json::Value::Null);
 }
 
 /// `fairq kill $GROUP $ID` gives each text its own rule in one request: the stages of the group
