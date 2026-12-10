@@ -69,6 +69,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill whose mark cannot be made (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill and an abort between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-09: rows for a cancel whose record cannot be written (issue #322).
+// Modified by the local-resource-coordinator fork, 2026-12-10: rows for a cancel of a group and of two names, whose jobs leave the queue under one lock (issue #339).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -12044,6 +12045,182 @@ fn a_cancel_of_a_stage_and_of_its_group_finds_the_stage_stopped() {
     for id in &stages {
         assert_eq!(h.state_of(id), "cancelled");
     }
+}
+
+/// A group named before one of its stages: the stage left the queue with its group, so its own
+/// name gets the refusal of one job that stopped, as when each name was read at its turn (#339).
+#[test]
+fn a_cancel_of_a_group_and_then_of_its_stage_refuses_the_stage() {
+    let h = Harness::new("cancelgroupstage", ABORT_CONFIG);
+    h.ok(&["pause", "queue"]);
+    let pipeline = h.root.join("two.toml");
+    std::fs::write(
+        &pipeline,
+        "[[jobs]]\nname = \"first\"\ncommand = [\"true\"]\n\n\
+         [[jobs]]\nname = \"second\"\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    let group = h.ok(&["pipeline", pipeline.to_str().unwrap()]);
+    let text = h.ok(&["list", "--group", &group, "--json"]);
+    let jobs: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(jobs.len(), 2, "{text}");
+    let stage = jobs[1]["id"].as_str().unwrap();
+
+    let out = h.fairq(&["cancel", &group, stage]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert_eq!(
+        stderr,
+        format!("fairq: the job {stage} is in the state `cancelled`, so fairq cannot cancel it\n")
+    );
+    assert_eq!(stdout.matches(" left the queue\n").count(), 2, "{stdout}");
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+}
+
+/// `fairq cancel $GROUP` leaves no stage to start between two turns of its walk (#339). The first
+/// stage waits for a lock another job holds, each later one for the stage before it.
+fn a_cancel_of_a_chained_group(name: &str, link: &str) {
+    const STAGES: usize = 30;
+    let h = Harness::with_default_config(name);
+    let mark = h.root.join("hook.txt");
+    let config = std::fs::read_to_string(h.root.join("cfg/fairq.toml")).unwrap();
+    h.write_config(&format!(
+        "{config}[hooks]\non_stop_states = [\"cancelled\"]\n\
+         on_stop = [\"sh\", \"-c\", \"echo $FAIRQ_JOB_ID >> {}\"]\n",
+        mark.display()
+    ));
+    let holder = h.ok(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--lock", "one", "--", "sleep", "60",
+    ]);
+    h.until(
+        "the holder of the lock operates",
+        Duration::from_secs(30),
+        || h.state_of(&holder) == "running",
+    );
+    let pipeline = h.root.join("chain.toml");
+    let stages: String = (0..STAGES)
+        .map(|n| {
+            let wait = match n {
+                0 => String::from("locks = [\"one\"]\n"),
+                _ => format!("{link} = [\"s{}\"]\n", n - 1),
+            };
+            format!("[[jobs]]\nname = \"s{n}\"\ncommand = [\"sleep\", \"60\"]\n{wait}\n")
+        })
+        .collect();
+    std::fs::write(&pipeline, stages).unwrap();
+    let group = h.ok(&["pipeline", pipeline.to_str().unwrap()]);
+    let listed = || -> Vec<serde_json::Value> {
+        serde_json::from_str(&h.ok(&["list", "--group", &group, "--json"])).unwrap()
+    };
+    h.until("every stage waits", Duration::from_secs(30), || {
+        let jobs = listed();
+        jobs.len() == STAGES && jobs.iter().all(|j| j["state"] == "queued")
+    });
+
+    let out = h.fairq(&["cancel", &group]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let jobs = listed();
+    let started = jobs.iter().filter(|j| !j["started_at"].is_null()).count();
+    h.fairq(&["kill", &group]);
+    h.ok(&["kill", &holder]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(stderr, "", "stdout: {stdout}");
+    assert_eq!(
+        stdout.matches(" left the queue\n").count(),
+        STAGES,
+        "{stdout}"
+    );
+    assert_eq!(started, 0, "a stage that waited must never start: {jobs:?}");
+    for j in &jobs {
+        assert_eq!(j["state"], "cancelled", "{j}");
+    }
+
+    // Each stage that left the queue runs the stop hook one time, as after one `fairq cancel`.
+    h.until(
+        "the stop hook wrote its lines",
+        Duration::from_secs(60),
+        || h.hook_lines().len() >= STAGES,
+    );
+    let mut lines = h.hook_lines();
+    lines.sort();
+    let mut ids: Vec<&str> = jobs.iter().map(|j| j["id"].as_str().unwrap()).collect();
+    ids.sort();
+    assert_eq!(lines, ids, "one line of the stop hook for each stage");
+}
+
+#[test]
+fn a_cancel_of_a_group_leaves_no_after_stage_to_start_between_its_turns() {
+    a_cancel_of_a_chained_group("cancelchainafter", "after");
+}
+
+#[test]
+fn a_cancel_of_a_group_leaves_no_needs_stage_skipped_between_its_turns() {
+    a_cancel_of_a_chained_group("cancelchainneeds", "needs");
+}
+
+/// One request names a job and then the job that waits for it (#339). The coordinator pauses
+/// after each name, with its lock, so the second job neither starts nor is skipped in that time.
+fn a_cancel_of_a_job_and_of_the_job_that_waits_for_it(name: &str, link: &str) {
+    let mut h = Harness::with_default_config(name);
+    h.extra_env.push((
+        "FAIRQ_TEST_PAUSE_AFTER_CANCEL_NAME_MS".into(),
+        "1500".into(),
+    ));
+    let holder = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--lock", "one", "--", "sleep", "60",
+    ]);
+    h.until(
+        "the holder of the lock operates",
+        Duration::from_secs(30),
+        || h.state_of(&holder) == "running",
+    );
+    let first = h.submit(&["submit", "--lock", "one", "--", "sleep", "60"]);
+    let second = h.submit(&["submit", link, &first, "--", "sleep", "60"]);
+    assert_eq!(h.state_of(&first), "queued");
+    assert_eq!(h.state_of(&second), "queued");
+
+    let out = h.fairq(&["cancel", &first, &second]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let record = h.status_json(&second);
+    h.fairq(&["kill", &second]);
+    h.ok(&["kill", &holder]);
+
+    // The pause ran, so a version that frees the lock between two names had the time to start
+    // or to skip the second job.
+    let log = std::fs::read_to_string(h.root.join("state/fairq/run/daemon.log")).unwrap();
+    assert!(
+        log.contains("FAIRQ_TEST_PAUSE_AFTER_CANCEL_NAME_MS is set"),
+        "{log}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(stderr, "", "stdout: {stdout}");
+    assert_eq!(
+        stdout,
+        format!("{first} left the queue\n{second} left the queue\n")
+    );
+    assert_eq!(record["state"], "cancelled", "{record}");
+    assert!(record["started_at"].is_null(), "{record}");
+}
+
+#[test]
+fn a_cancel_of_two_names_leaves_no_after_job_to_start_between_them() {
+    a_cancel_of_a_job_and_of_the_job_that_waits_for_it("cancelnamesafter", "--after");
+}
+
+#[test]
+fn a_cancel_of_two_names_leaves_no_needs_job_skipped_between_them() {
+    a_cancel_of_a_job_and_of_the_job_that_waits_for_it("cancelnamesneeds", "--needs");
 }
 
 /// One request names a job and then two groups. The signal of the job frees its slot, and no

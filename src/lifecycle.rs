@@ -5,6 +5,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill refuses, and sends no signal, when it cannot make its mark (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill of a job between two attempts writes its mark and waits for the stop (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-09: the cancel step takes the reason of the record and is shared with fairq cancel, with the refusal for a record that fairq could not write (issue #322).
+// Modified by the local-resource-coordinator fork, 2026-12-10: fairq cancel takes every job of one request out of the queue under one lock, in cancel_many (issue #339).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -1049,6 +1050,86 @@ pub fn kill_many(
     targets.iter().enumerate().map(of).collect()
 }
 
+/// Pauses `cancel_many` after the jobs of each name, with the lock held, in milliseconds. **This
+/// variable exists for the tests of fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const PAUSE_AFTER_CANCEL_NAME: &str = "FAIRQ_TEST_PAUSE_AFTER_CANCEL_NAME_MS";
+
+/// Answers a `CancelMany` (#339). EVERY job of the request leaves the queue under ONE lock: a job
+/// that waits for a cancelled job starts, or is skipped, as soon as the lock is free.
+pub fn cancel_many(
+    coord: &Arc<Coordinator>,
+    targets: &[(&[crate::proto::NamedJob], bool)],
+) -> Vec<Vec<crate::proto::StopLine>> {
+    let now = crate::sys::now_secs();
+    let mut left = Vec::new();
+    let mut lines = Vec::new();
+    {
+        let mut state = coord.state.lock().unwrap();
+        for (jobs, whole) in targets {
+            let mut of_this_name = Vec::new();
+            for named in *jobs {
+                let id = named.id;
+                // The state of this moment, so a later name finds what an earlier name cancelled.
+                let known = state.known(id).map(|j| j.state());
+                let (done, answer) = match state.jobs.get_mut(&id) {
+                    Some(job) if job.status.state == JobState::Queued => {
+                        match cancel_under_the_lock(job, now, None) {
+                            Ok(()) => {
+                                left.push((id, job.status.clone()));
+                                ("left-the-queue", Response::Ok)
+                            }
+                            Err(why) => ("refused", not_written(id, &why)),
+                        }
+                    }
+                    _ => match known {
+                        Some(s) if *whole && s.is_terminal() => ("already-stopped", Response::Ok),
+                        Some(s) => ("refused", crate::daemon::refusal_for_a_cancel(id, s)),
+                        // `fairq clean` took the record after the name was read.
+                        None if *whole && named.state.is_terminal() => {
+                            ("already-stopped", Response::Ok)
+                        }
+                        None => ("refused", crate::daemon::no_such_job(id)),
+                    },
+                };
+                of_this_name.push(stop_line(id, done, answer));
+            }
+            lines.push(of_this_name);
+            // A test holds the cancel here: a version that frees the lock between two names
+            // leaves this time for the scheduler to start or skip a job of a later name.
+            #[cfg(debug_assertions)]
+            if let Some(ms) = std::env::var(PAUSE_AFTER_CANCEL_NAME)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                log(&format!(
+                    "fairq pauses {ms} ms after a name of a cancel because \
+                     {PAUSE_AFTER_CANCEL_NAME} is set"
+                ));
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
+        let gone: std::collections::HashSet<uuid::Uuid> = left.iter().map(|(id, _)| *id).collect();
+        state.queue.retain(|q| !gone.contains(q));
+        state.publish_changes();
+    }
+    coord.notify();
+
+    // Outside the lock, as `cancel_queued` does it: the write that waits for the disk, and then
+    // the stop hook of each job that left the queue.
+    for (id, status) in &left {
+        if let Ok(dir) = paths::job_dir(id) {
+            if let Err(e) = job::write_status(&dir, status) {
+                log(&format!(
+                    "the cancelled record of the job {id} did not reach the disk: {e:#}"
+                ));
+            }
+            crate::hook::fire_detached(&dir, status);
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,6 +1567,43 @@ mod tests {
         let line = &lines[0][0];
         assert_eq!(line.kind, Some(ErrorKind::Internal), "{line:?}");
         assert!(asked.elapsed() < Duration::from_secs(2), "no second turn");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// `cancel_many` reads each state under its lock (#339): a stage that started after its name
+    /// was read keeps its refusal, and a record that `fairq clean` took is no fault of a pipeline.
+    #[test]
+    fn a_cancel_of_many_reads_each_state_under_its_lock() {
+        let (_lock, _var, dir) = isolated_state();
+        let coord = Arc::new(Coordinator::new(
+            crate::config::Config::default(),
+            0,
+            crate::config::LookClocks::now(),
+        ));
+        let mut job = queued_job(Some("boot"), chain());
+        job.status.state = JobState::Running;
+        let started = job.status.id;
+        coord.state.lock().unwrap().jobs.insert(started, job);
+        let gone = uuid::Uuid::new_v4();
+        let named = |id, state| crate::proto::NamedJob {
+            id,
+            name: "t".into(),
+            state,
+        };
+        let read = [
+            named(started, JobState::Queued),
+            named(gone, JobState::Completed),
+        ];
+
+        let lines = cancel_many(&coord, &[(&read[..], true), (&read[1..], false)]);
+
+        let refusal = lines[0][0].refusal.as_deref().unwrap_or_default();
+        assert!(refusal.contains("operates now"), "{lines:?}");
+        assert_eq!(
+            lines[0][1],
+            stop_line(gone, "already-stopped", Response::Ok)
+        );
+        assert_eq!(lines[1][0].kind, Some(ErrorKind::NoSuchJob), "{lines:?}");
         std::fs::remove_dir_all(dir).ok();
     }
 

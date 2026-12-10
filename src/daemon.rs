@@ -17,6 +17,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-04: a KillMany stops in lifecycle::kill_many: every pipeline or fan-out of the request leaves the queue under one lock before any signal (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-09: a cancel writes the record first, under the lock, and a record that fairq could not write leaves the job in the queue, with a refusal (issue #322).
+// Modified by the local-resource-coordinator fork, 2026-12-10: a CancelMany stops in lifecycle::cancel_many: every job of the request leaves the queue under one lock (issue #339).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -2765,8 +2766,7 @@ fn handle_query(coord: &Arc<Coordinator>, filter: &crate::proto::JobFilter) -> R
 ///     START after the command said that it stopped everything.
 ///   * A text that named ONE job gets the refusal of that job, with its step.
 ///
-/// The state of a job comes from the moment of the request and the action
-/// tests it again, because a job can start between the two.
+/// Each stop reads the state of a job under its lock: a job can start after its name was read.
 fn handle_stop_many(
     coord: &Arc<Coordinator>,
     handles: Vec<String>,
@@ -2780,33 +2780,38 @@ fn handle_stop_many(
         state.publish_changes();
     }
 
-    // A CancelMany reads each name at its turn, so a name finds the stages that an earlier name
-    // of the request took out of the queue; a KillMany reads them all for its one locked pass.
+    // Every name is read before the one locked pass of a cancel (#339) or a kill (#315). No name
+    // reads the state of a job: the pass reads each state under its lock.
     let resolved: Vec<_> = handles
         .into_iter()
         .map(|handle| {
-            let found = kill.map(|_| resolve_handle(coord, &handle));
+            let found = resolve_handle(coord, &handle);
             (handle, found)
         })
         .collect();
-    // A KillMany stops in `kill_many`: every pipeline of the request leaves the queue under one
-    // lock, before any signal of the request (#315).
-    let mut killed = match kill {
+    let found = resolved.iter().filter_map(|(_, found)| found.as_ref().ok());
+    let mut stopped = match kill {
+        // A KillMany stops in `kill_many`: every pipeline of the request leaves the queue under
+        // one lock, before any signal of the request (#315).
         Some((signal, grace_secs)) => {
-            let targets: Vec<(&[uuid::Uuid], bool)> = resolved
-                .iter()
-                .filter_map(|(_, found)| found.as_ref()?.as_ref().ok())
+            let targets: Vec<(&[uuid::Uuid], bool)> = found
                 .map(|t| (t.ids.as_slice(), t.group.is_some()))
                 .collect();
             crate::lifecycle::kill_many(coord, &targets, signal, grace_secs)
         }
-        None => Vec::new(),
+        // A CancelMany stops in `cancel_many`: every job of the request leaves the queue under
+        // one lock (#339).
+        None => {
+            let targets: Vec<(&[crate::proto::NamedJob], bool)> = found
+                .map(|t| (t.jobs.as_slice(), t.group.is_some()))
+                .collect();
+            crate::lifecycle::cancel_many(coord, &targets)
+        }
     }
     .into_iter();
 
     let mut outcomes = Vec::new();
     for (handle, found) in resolved {
-        let found = found.unwrap_or_else(|| resolve_handle(coord, &handle));
         let targets = match found {
             Ok(t) => t,
             Err(e) => {
@@ -2819,33 +2824,17 @@ fn handle_stop_many(
                 continue;
             }
         };
-        let whole_pipeline = targets.group.is_some();
-        let lines = match killed.next() {
-            Some(lines) => lines,
-            None => targets
-                .jobs
-                .iter()
-                .map(|named| {
-                    let (done, answer) = if whole_pipeline && named.state.is_terminal() {
-                        ("already-stopped", Response::Ok)
-                    } else {
-                        ("left-the-queue", handle_cancel(coord, named.id))
-                    };
-                    crate::lifecycle::stop_line(named.id, done, answer)
-                })
-                .collect(),
-        };
         outcomes.push(crate::proto::StopOutcome {
             handle,
             group: targets.group,
-            lines,
+            lines: stopped.next().unwrap_or_default(),
             error: None,
         });
     }
     Response::Stopped { outcomes }
 }
 
-fn no_such_job(id: uuid::Uuid) -> Response {
+pub(crate) fn no_such_job(id: uuid::Uuid) -> Response {
     Response::error(
         ErrorKind::NoSuchJob,
         format!("there is no job with the id {id}"),
@@ -3400,7 +3389,7 @@ fn handle_cancel(coord: &Arc<Coordinator>, id: uuid::Uuid) -> Response {
 /// This function is separate because the states that reach it need a race, and
 /// a race is not a test. The words are the part that a reader acts on, and
 /// they are testable here.
-fn refusal_for_a_cancel(id: uuid::Uuid, state: JobState) -> Response {
+pub(crate) fn refusal_for_a_cancel(id: uuid::Uuid, state: JobState) -> Response {
     match state {
         // The job went back to the queue in the moment between the two steps
         // of the cancel. The cancel did not happen, and the remedy is the same
