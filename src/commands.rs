@@ -32,6 +32,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-07: three notes on fairq run name the job that answers a stop with an exit code (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: Ctrl-C on fairq run prints a refusal of its kill that is not about the state of the job (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: a kill that worked says `received the kill`, also true for a job stopped between two attempts (issue #329).
+// Modified by the local-resource-coordinator fork, 2026-12-09: Ctrl-C on fairq run prints a refusal of its cancel that is not about the state of the job (issue #322).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -6561,7 +6562,14 @@ fn stop_own_job(client: &mut Client, id: uuid::Uuid) -> bool {
             );
             false
         }
-        Ok(Response::Error { .. }) => false,
+        // The refusal of the cancel. One about the state is a short moment of the job; every
+        // other one says why the job stays in the queue (#322).
+        Ok(Response::Error { message, kind }) => {
+            if kind != ErrorKind::WrongState {
+                eprintln!("fairq: {message}");
+            }
+            false
+        }
         Ok(_) => true,
     }
 }

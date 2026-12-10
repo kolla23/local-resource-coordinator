@@ -16,6 +16,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-17: the FreeIds request says which ids no job and no submission in progress holds (issue #200).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-04: a KillMany stops in lifecycle::kill_many: every pipeline or fan-out of the request leaves the queue under one lock before any signal (issue #315).
+// Modified by the local-resource-coordinator fork, 2026-12-09: a cancel writes the record first, under the lock, and a record that fairq could not write leaves the job in the queue, with a refusal (issue #322).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -2071,18 +2072,21 @@ struct OwnedJobs {
 impl Drop for OwnedJobs {
     fn drop(&mut self) {
         for id in std::mem::take(&mut self.ids) {
-            if cancel_queued(
-                &self.coord,
-                id,
-                Some(String::from(
-                    "the command that started this job stopped, so the job did not start. \
-                     Submit it again with `fairq submit` for work that must live longer than \
-                     the command that starts it.",
-                )),
-            ) {
-                log(&format!(
+            let reason = String::from(
+                "the command that started this job stopped, so the job did not start. \
+                 Submit it again with `fairq submit` for work that must live longer than \
+                 the command that starts it.",
+            );
+            match cancel_queued(&self.coord, id, Some(reason)) {
+                Ok(true) => log(&format!(
                     "the job {id} is cancelled, because the command that owns it stopped"
-                ));
+                )),
+                Ok(false) => {}
+                // Nobody reads an answer here, so the log holds the fault (#322).
+                Err(why) => log(&format!(
+                    "the command that owns the job {id} stopped, and fairq could not write the \
+                     record of its cancel, so the job stays in the queue and can start: {why}"
+                )),
             }
         }
     }
@@ -3317,9 +3321,9 @@ fn handle_wait(coord: &Arc<Coordinator>, id: uuid::Uuid) -> Response {
 
 /// Cancels a job that still waits in the queue.
 ///
-/// Gives `true` when this call cancelled the job. A job that started, or that
-/// stopped, keeps its state and gives `false`: a job that operates holds a
-/// claim and does work, and its output stays for a reader that attaches again.
+/// Gives `Ok(true)` when this call cancelled the job. A job that started or stopped keeps its
+/// state and gives `Ok(false)`: it holds a claim, and its output stays for a reader. `Err` says
+/// why the record could not be written, and the job then stays in the queue (#322).
 ///
 /// `reason` says WHY fairq cancelled the job, for a cancel that no person asked
 /// for. The state stays `cancelled`, so it never reads as a failure of the
@@ -3331,41 +3335,50 @@ fn handle_wait(coord: &Arc<Coordinator>, id: uuid::Uuid) -> Response {
 /// goes back to the queue and keeps the text of the attempt that failed. That
 /// text on a cancelled record tells a reader that the job failed and starts
 /// again, and both of those are then false.
-fn cancel_queued(coord: &Arc<Coordinator>, id: uuid::Uuid, reason: Option<String>) -> bool {
+fn cancel_queued(
+    coord: &Arc<Coordinator>,
+    id: uuid::Uuid,
+    reason: Option<String>,
+) -> Result<bool, String> {
     let mut state = coord.state.lock().unwrap();
 
     let Some(job) = state.jobs.get_mut(&id) else {
-        return false;
+        return Ok(false);
     };
     if job.status.state != JobState::Queued {
-        return false;
+        return Ok(false);
     }
 
-    job.status.state = JobState::Cancelled;
-    job.status.finished_at = Some(sys::now_secs());
-    job.status.blocked_reason = None;
-    job.status.error = reason;
+    // The record first, under the lock, and the memory after it: see `plan_abort` (#322).
+    crate::lifecycle::cancel_under_the_lock(job, sys::now_secs(), reason)?;
     let status = job.status.clone();
     state.queue.retain(|q| *q != id);
     state.publish_changes();
     drop(state);
 
     if let Ok(dir) = paths::job_dir(&id) {
-        job::write_status(&dir, &status).ok();
+        // The write that waits for the disk. The record already says `cancelled`.
+        if let Err(e) = job::write_status(&dir, &status) {
+            log(&format!(
+                "the cancelled record of the job {id} did not reach the disk: {e:#}"
+            ));
+        }
         // A cancelled job is not in the default filter. A user who asks
         // for `cancelled` gets it here.
         crate::hook::fire_detached(&dir, &status);
     }
     coord.notify();
-    true
+    Ok(true)
 }
 
 fn handle_cancel(coord: &Arc<Coordinator>, id: uuid::Uuid) -> Response {
     // Try the cancel FIRST, and read the state only to explain a refusal. A job
     // can start between a look and an action, so an answer that comes from a
     // look can say that fairq cancelled a job that now operates.
-    if cancel_queued(coord, id, None) {
-        return Response::Ok;
+    match cancel_queued(coord, id, None) {
+        Ok(true) => return Response::Ok,
+        Ok(false) => {}
+        Err(why) => return crate::lifecycle::not_written(id, &why),
     }
 
     let state = coord.state.lock().unwrap();
@@ -3622,8 +3635,16 @@ mod tests {
     /// this test makes the state instead of racing for it.
     #[test]
     fn a_cancel_leaves_no_error_text_from_an_earlier_attempt() {
+        // The cancel writes the record first, so the job needs its directory. The state and the
+        // config come from a directory of this test, not from the environment of its reader.
+        let _lock = crate::testutil::env_lock();
+        let home =
+            crate::testutil::temp_dir().join(format!("fairq-cancel-{}", uuid::Uuid::new_v4()));
+        let _var = crate::testutil::EnvVar::set("XDG_STATE_HOME", home.to_str().unwrap());
+        let _cfg = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.to_str().unwrap());
         let coord = Arc::new(Coordinator::new(Config::default(), 0, LookClocks::now()));
         let id = uuid::Uuid::new_v4();
+        std::fs::create_dir_all(paths::job_dir(&id).unwrap()).unwrap();
 
         {
             let mut state = coord.state.lock().unwrap();
@@ -3647,8 +3668,9 @@ mod tests {
             state.queue.push(id);
         }
 
-        assert!(
+        assert_eq!(
             cancel_queued(&coord, id, None),
+            Ok(true),
             "a job that waits must cancel"
         );
 
@@ -3660,6 +3682,8 @@ mod tests {
             "a cancel that a person typed leaves no error on the record: {:?}",
             status.error
         );
+        drop(state);
+        std::fs::remove_dir_all(home).ok();
     }
 
     /// A cancel that did not happen must name the step that fits the state.
