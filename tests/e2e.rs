@@ -70,6 +70,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: rows for a kill and an abort between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-09: rows for a cancel whose record cannot be written (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-10: rows for a cancel of a group and of two names, whose jobs leave the queue under one lock (issue #339).
+// Modified by the local-resource-coordinator fork, 2026-12-12: the rows that signal fairq run wait until it owns its job (issue #341).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -11869,23 +11870,41 @@ fn a_cancel_that_names_a_stage_twice_and_its_group_refuses_it_each_time() {
     assert_eq!(h.state_of(&unwritable), "queued");
 }
 
-/// Starts `fairq run` on a paused queue and waits until it says why its job waits. Gives the
-/// command, the id of its job, and its stderr as it arrives.
-fn a_fairq_run_that_owns_a_job_that_waits(
+/// The stderr of a `fairq run`, read beside the test as it arrives.
+struct Said {
+    text: Arc<std::sync::Mutex<String>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Said {
+    fn has(&self, needle: &str) -> bool {
+        self.text.lock().unwrap().contains(needle)
+    }
+
+    /// All of it. Call this after the command ended: it waits for the end of the pipe.
+    fn whole(self) -> String {
+        self.reader.join().expect("the reader of the stderr");
+        let text = self.text.lock().unwrap();
+        text.clone()
+    }
+}
+
+/// Starts `fairq run` and waits until its stderr holds `needle`, a text that only its wait loop
+/// writes: the loop starts after the command catches signals and owns its job (#341).
+fn a_fairq_run_that_says(
     h: &Harness,
-) -> (std::process::Child, String, Arc<std::sync::Mutex<String>>) {
+    args: &[&str],
+    needle: &str,
+) -> (std::process::Child, String, Said) {
     use std::io::Read as _;
-    // The reason of the job comes after the command catches signals and owns its job. The id
-    // file, and the notice of the submit about the pause, come before both.
-    h.ok(&["pause", "queue"]);
-    let (mut child, id) = h.run_bg(&["--cpu", "1", "--mem", "64MB", "--", "true"]);
+    let (mut child, id) = h.run_bg(args);
     let mut pipe = child
         .stderr
         .take()
         .expect("the stderr of fairq run is a pipe");
-    let said = Arc::new(std::sync::Mutex::new(String::new()));
-    let sink = Arc::clone(&said);
-    std::thread::spawn(move || {
+    let text = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = Arc::clone(&text);
+    let reader = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = pipe.read(&mut buf) {
             if n == 0 {
@@ -11895,12 +11914,40 @@ fn a_fairq_run_that_owns_a_job_that_waits(
             sink.lock().unwrap().push_str(&piece);
         }
     });
+    let said = Said { text, reader };
     h.until(
-        "fairq run says why its job waits",
+        "fairq run says what only its wait loop says",
         Duration::from_secs(30),
-        || said.lock().unwrap().contains("so fairq starts no job"),
+        || said.has(needle),
     );
     (child, id, said)
+}
+
+/// Starts `fairq run` on a paused queue and waits until it says why its job waits. The id file,
+/// and the notice of the submit about the pause, come before the command owns its job.
+fn a_fairq_run_that_owns_a_job_that_waits(h: &Harness) -> (std::process::Child, String, Said) {
+    h.ok(&["pause", "queue"]);
+    let job = ["--cpu", "1", "--mem", "64MB", "--", "true"];
+    a_fairq_run_that_says(h, &job, "so fairq starts no job")
+}
+
+/// Starts `fairq run` on a job that says on its stderr that it began and then sleeps `secs`, and
+/// waits until the command passes that text on.
+fn a_fairq_run_whose_job_began(
+    h: &Harness,
+    options: &[&str],
+    secs: &str,
+) -> (std::process::Child, String, Said) {
+    let job = [
+        "--",
+        TESTJOB,
+        "print",
+        "the-job-began",
+        "--stderr",
+        "sleep",
+        secs,
+    ];
+    a_fairq_run_that_says(h, &[options, &job[..]].concat(), "the-job-began")
 }
 
 /// A `fairq run` that a signal stops while the record of its job cannot be written leaves the job
@@ -11939,13 +11986,13 @@ fn fairq_run_says_why_its_job_stays_in_the_queue_when_the_cancel_cannot_be_writt
     h.until(
         "fairq run names the refusal",
         Duration::from_secs(30),
-        || said.lock().unwrap().contains(&stays_in_the_queue(&id)),
+        || said.has(&stays_in_the_queue(&id)),
     );
     put_the_record_back(&dir);
     assert_eq!(h.state_of(&id), "queued", "the job stays in the queue");
     h.ok(&["cancel", &id]);
     let out = wait_run(child, "a different command removed the job");
-    assert_eq!(out.status.code(), Some(125), "{}", said.lock().unwrap());
+    assert_eq!(out.status.code(), Some(125), "{}", said.whole());
 }
 
 /// `fairq kill $GROUP $ID` gives each text its own rule in one request: the stages of the group
@@ -15731,7 +15778,7 @@ fn fairq_run_and_fairq_wait_give_the_same_code_for_the_same_job() {
 #[test]
 fn fairq_run_says_when_this_command_stopped_the_job() {
     let h = Harness::with_default_config("runctrlc");
-    let (child, id) = h.run_bg(&["--", "sleep", "60"]);
+    let (child, id, said) = a_fairq_run_whose_job_began(&h, &[], "60");
     h.until(
         "the job of `fairq run` starts",
         Duration::from_secs(30),
@@ -15743,7 +15790,7 @@ fn fairq_run_says_when_this_command_stopped_the_job() {
     assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
 
     let out = wait_run(child, "Ctrl-C stopped the job");
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = said.whole();
     assert_eq!(
         out.status.code(),
         Some(125),
@@ -15770,18 +15817,17 @@ fn ctrl_c_removes_the_job_of_fairq_run_from_the_queue() {
     let h = Harness::with_default_config("runctrlcq");
 
     let blocker = h.submit(&["submit", "--", "sleep", "60"]);
-    let (child, id) = h.run_bg(&["--needs", &blocker, "--", "echo", "never"]);
-    h.until(
-        "the job of `fairq run` waits",
-        Duration::from_secs(30),
-        || h.state_of(&id) == "queued",
+    let (child, id, said) = a_fairq_run_that_says(
+        &h,
+        &["--needs", &blocker, "--", "echo", "never"],
+        "fairq: waits for the job",
     );
 
     let pid = child.id() as i32;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
 
     let out = wait_run(child, "Ctrl-C removed the job from the queue");
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = said.whole();
     assert_eq!(
         out.status.code(),
         Some(125),
@@ -22762,17 +22808,18 @@ fn ctrl_c_on_fairq_run_gives_125_for_a_job_that_answers_with_an_exit_code() {
     let h = Harness::with_default_config("runtrap");
     let ready = h.root.join("ready");
     let script = format!(
-        "trap 'exit 3' TERM; touch {}; sleep 60 & wait",
+        "trap 'exit 3' TERM; touch {}; echo the-job-began >&2; sleep 60 & wait",
         ready.display()
     );
-    let (child, id) = h.run_bg(&["--", "bash", "-c", &script]);
+    let (child, id, said) =
+        a_fairq_run_that_says(&h, &["--", "bash", "-c", &script], "the-job-began");
     h.until("the job set its trap", Duration::from_secs(30), || {
         ready.exists() && h.has_started(&id)
     });
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
 
     let out = wait_run(child, "Ctrl-C stopped the job");
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = said.whole();
     let s = h.status_json(&id);
     assert_eq!(
         out.status.code(),
@@ -24686,11 +24733,10 @@ fn a_kill_of_fairq_run_cancels_a_job_that_never_started() {
         h.state_of(&blocker) == "running"
     });
 
-    let (mut child, id) = h.run_bg(&["--cpu", "1", "--mem", "64MB", "--", "sleep", "5"]);
-    h.until(
-        "the job of fairq run waits",
-        Duration::from_secs(30),
-        || h.state_of(&id) == "queued",
+    let (mut child, id, _) = a_fairq_run_that_says(
+        &h,
+        &["--cpu", "1", "--mem", "64MB", "--", "sleep", "5"],
+        "fairq: waits for cores",
     );
 
     // SIGKILL. The command runs no code after this point.
@@ -24728,7 +24774,8 @@ fn a_kill_of_fairq_run_leaves_a_job_that_operates() {
     let h = Harness::new("runkillrun", "");
 
     // A small memory claim, so this job starts on a machine of any size.
-    let (mut child, id) = h.run_bg(&["--cpu", "1", "--mem", "64MB", "--", "sleep", "12"]);
+    let (mut child, id, _) =
+        a_fairq_run_whose_job_began(&h, &["--cpu", "1", "--mem", "64MB"], "12");
     h.until("the job operates", Duration::from_secs(30), || {
         h.state_of(&id) == "running"
     });
@@ -32595,7 +32642,7 @@ fn an_abort_names_a_job_whose_kill_it_could_not_record() {
 #[test]
 fn fairq_run_says_why_its_job_got_no_stop_when_the_kill_cannot_be_recorded() {
     let h = Harness::with_default_config("runnomark");
-    let (child, id) = h.run_bg(&["--", "sleep", "60"]);
+    let (child, id, said) = a_fairq_run_whose_job_began(&h, &[], "60");
     h.until(
         "the job of `fairq run` starts",
         Duration::from_secs(30),
@@ -32608,8 +32655,8 @@ fn fairq_run_says_why_its_job_got_no_stop_when_the_kill_cannot_be_recorded() {
     assert_eq!(h.state_of(&id), "running", "no signal reached the job");
     std::fs::remove_file(&mark).unwrap();
     h.ok(&["kill", &id, "--grace", "1s"]);
-    let out = wait_run(child, "a different command killed the job");
-    let err = String::from_utf8_lossy(&out.stderr);
+    wait_run(child, "a different command killed the job");
+    let err = said.whole();
     assert!(
         err.contains(&format!("fairq could not record the kill of the job {id}")),
         "`fairq run` must say why the job got no stop: {err}"
