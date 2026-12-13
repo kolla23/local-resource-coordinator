@@ -33,6 +33,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: Ctrl-C on fairq run prints a refusal of its kill that is not about the state of the job (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: a kill that worked says `received the kill`, also true for a job stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-09: Ctrl-C on fairq run prints a refusal of its cancel that is not about the state of the job (issue #322).
+// Modified by the local-resource-coordinator fork, 2026-12-13: the comment in run() names the signals that the ownership of a job does not cover (issue #341).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -6393,13 +6394,9 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
     catch_run_signals();
 
     // Give the job to this connection, so the coordinator cancels it when this
-    // command stops without notice.
-    //
-    // The handler above covers Ctrl-C and SIGTERM, and it cannot cover every
-    // way that a command stops. SIGKILL runs no code here, and a signal that
-    // arrives in the moment between the submit and the handler meets the
-    // default behaviour of the system. The connection covers each of those,
-    // because the kernel closes it when this process stops.
+    // command stops without notice: SIGKILL runs no code here, and the kernel
+    // closes the connection. A signal that ends this command before it sends
+    // this request leaves a job that waits with no owner (#347).
     if owns_jobs && !deduplicated {
         own_the_job(&mut client, id);
     }
