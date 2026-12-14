@@ -2711,11 +2711,13 @@ fn a_wait_says_why_the_job_does_not_start() {
          [system]\nreserve_mem = \"0\"\nmax_pressure = 100\n",
     );
 
-    let holder = h.submit(&["submit", "--cpu", "2", "--", "sleep", "20"]);
+    // A job with no memory claim takes the machine's memory per core, which can exceed this
+    // budget; the reason would then open with other words than the helper's (#348).
+    let holder = h.submit(&["submit", "--cpu", "2", "--mem", "100MB", "--", "sleep", "20"]);
     h.until("the first job starts", Duration::from_secs(45), || {
         h.has_started(&holder)
     });
-    let waiter = h.submit(&["submit", "--cpu", "2", "--", "true"]);
+    let waiter = h.submit(&["submit", "--cpu", "2", "--mem", "100MB", "--", "true"]);
     h.until("the second job waits", Duration::from_secs(30), || {
         !h.status_json(&waiter)["blocked_reason"].is_null()
     });
