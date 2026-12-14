@@ -71,6 +71,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-09: rows for a cancel whose record cannot be written (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-10: rows for a cancel of a group and of two names, whose jobs leave the queue under one lock (issue #339).
 // Modified by the local-resource-coordinator fork, 2026-12-12: the rows that signal fairq run wait until it owns its job (issue #341).
+// Modified by the local-resource-coordinator fork, 2026-12-13: the drain row reads the seconds of a silent coordinator as a measured time, not as the ceiling (issue #279).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -28635,14 +28636,25 @@ fn pause_drain_gives_124_when_the_coordinator_goes_silent_on_the_info() {
     isolate(&mut cmd, &c.root, &c.root.join("peers"));
     cmd.env(fairq_ceiling_variable(), "3");
 
+    let began = Instant::now();
     let out = cmd.output().expect("fairq did not start");
+    let took = began.elapsed().as_secs_f64();
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(124), "{stderr}");
+    // The number is the time that fairq measured (#279): at least 2.5 s (the ceiling of 3 s less
+    // 0.5 s of stall), at most this command's time plus rounding, and under 5 s (2 s of stall).
+    let waited: f64 = stderr
+        .split_once("took the request and gave no answer in ")
+        .and_then(|(_, rest)| rest.split_once(" seconds"))
+        .and_then(|(number, _)| number.parse().ok())
+        .unwrap_or_else(|| panic!("no time in: {stderr}"));
+    assert!(waited >= 2.5, "the wait ended before the ceiling: {stderr}");
     assert!(
-        stderr.contains("took the request and gave no answer in 3.0 seconds"),
-        "{stderr}"
+        waited <= took + 0.05,
+        "the command took {took:.3} s: {stderr}"
     );
+    assert!(waited < 5.0, "the wait ran 2 s past the ceiling: {stderr}");
     let ops = c.ops();
     assert!(
         ops.iter()
