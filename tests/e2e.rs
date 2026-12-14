@@ -72,6 +72,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-10: rows for a cancel of a group and of two names, whose jobs leave the queue under one lock (issue #339).
 // Modified by the local-resource-coordinator fork, 2026-12-12: the rows that signal fairq run wait until it owns its job (issue #341).
 // Modified by the local-resource-coordinator fork, 2026-12-13: the drain row reads the seconds of a silent coordinator as a measured time, not as the ceiling (issue #279).
+// Modified by the local-resource-coordinator fork, 2026-12-14: the rows that signal fairq wait first read a queue reason, which only its wait writes (issue #348).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -1183,26 +1184,27 @@ fn a_signal_that_stopped_the_job_gives_its_own_code() {
 #[test]
 fn a_signal_to_the_wait_gives_the_code_of_a_broken_wait() {
     let h = Harness::with_default_config("waitsig");
-    let id = h.submit(&["submit", "--", TESTJOB, "sleep", "30"]);
+    let holder = h.submit(&["submit", "--", TESTJOB, "sleep", "30"]);
+    let id = h.submit(&["submit", "--after", &holder, "--", TESTJOB, "sleep", "30"]);
+
+    // The wait gives the reason of the queue only after its trap. The job then starts, so the
+    // signal meets the trap of a wait for a job that operates.
+    let (mut child, said) = a_fairq_wait_that_says(&h, &["wait", &id]);
+    h.stop(&holder);
     h.until("the job starts", Duration::from_secs(45), || {
         h.has_started(&id)
     });
-
-    let child = h.spawn(&["wait", &id]);
-    // Give the command time to reach its wait, so the signal meets the trap
-    // and not the moments before it.
-    std::thread::sleep(Duration::from_millis(800));
     unsafe {
         libc::kill(child.id() as i32, libc::SIGINT);
     }
-    let out = child.wait_with_output().expect("the wait did not stop");
+    let code = child.wait().expect("the wait did not stop").code();
     assert_eq!(
-        out.status.code(),
+        code,
         Some(122),
         "a wait that a signal stopped must not give 130"
     );
 
-    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    let said = said.whole();
     assert!(
         said.contains("fairq status") && said.contains("--wait"),
         "the message must give the command that attaches again: {said}"
@@ -1612,14 +1614,14 @@ fn a_wait_for_many_jobs_says_why_the_later_job_waits() {
         "submit", "--cpu", "1", "--mem", "100MB", "--needs", &holder, "--", TESTJOB, "exit", "0",
     ]);
 
-    let child = h.spawn(&["wait", &first, &second, "--timeout", "30s"]);
     // The first job stops at 6 seconds, and the wait then moves to the second.
-    std::thread::sleep(Duration::from_secs(12));
+    let args = ["wait", &first, &second, "--timeout", "30s"];
+    let (mut child, said) = a_fairq_wait_that_says(&h, &args);
     unsafe {
         libc::kill(child.id() as i32, libc::SIGINT);
     }
-    let out = child.wait_with_output().expect("the wait did not stop");
-    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    child.wait().expect("the wait did not stop");
+    let said = said.whole();
     assert!(
         said.contains(&holder[..8]) || said.contains("holder"),
         "the wait must say that the second job waits for the holder: {said}"
@@ -2727,13 +2729,13 @@ fn a_wait_says_why_the_job_does_not_start() {
         .to_string();
     assert!(!reason.is_empty(), "the record must hold a reason");
 
-    let child = h.spawn(&["wait", &waiter, "--timeout", "6s"]);
-    std::thread::sleep(Duration::from_secs(5));
+    let args = ["wait", &waiter, "--timeout", "30s"];
+    let (mut child, said) = a_fairq_wait_that_says(&h, &args);
     unsafe {
         libc::kill(child.id() as i32, libc::SIGINT);
     }
-    let out = child.wait_with_output().expect("the wait did not stop");
-    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    child.wait().expect("the wait did not stop");
+    let said = said.whole();
     assert!(
         said.contains(&reason),
         "the wait must give the reason of the record `{reason}`: {said}"
@@ -11871,13 +11873,31 @@ fn a_cancel_that_names_a_stage_twice_and_its_group_refuses_it_each_time() {
     assert_eq!(h.state_of(&unwritable), "queued");
 }
 
-/// The stderr of a `fairq run`, read beside the test as it arrives.
+/// The stderr of a fairq command, read beside the test as it arrives.
 struct Said {
     text: Arc<std::sync::Mutex<String>>,
     reader: std::thread::JoinHandle<()>,
 }
 
 impl Said {
+    /// Reads the pipe in a thread of its own, until the pipe ends.
+    fn of(mut pipe: std::process::ChildStderr) -> Said {
+        use std::io::Read as _;
+        let text = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = Arc::clone(&text);
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let piece = String::from_utf8_lossy(&buf[..n]).to_string();
+                sink.lock().unwrap().push_str(&piece);
+            }
+        });
+        Said { text, reader }
+    }
+
     fn has(&self, needle: &str) -> bool {
         self.text.lock().unwrap().contains(needle)
     }
@@ -11897,31 +11917,35 @@ fn a_fairq_run_that_says(
     args: &[&str],
     needle: &str,
 ) -> (std::process::Child, String, Said) {
-    use std::io::Read as _;
     let (mut child, id) = h.run_bg(args);
-    let mut pipe = child
+    let pipe = child
         .stderr
         .take()
         .expect("the stderr of fairq run is a pipe");
-    let text = Arc::new(std::sync::Mutex::new(String::new()));
-    let sink = Arc::clone(&text);
-    let reader = std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = pipe.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            let piece = String::from_utf8_lossy(&buf[..n]).to_string();
-            sink.lock().unwrap().push_str(&piece);
-        }
-    });
-    let said = Said { text, reader };
+    let said = Said::of(pipe);
     h.until(
         "fairq run says what only its wait loop says",
         Duration::from_secs(30),
         || said.has(needle),
     );
     (child, id, said)
+}
+
+/// Starts a fairq command that waits for a job and returns once a queue reason begins on its
+/// stderr: only the wait writes one, after its trap (#348). The rows check what the reason says.
+fn a_fairq_wait_that_says(h: &Harness, args: &[&str]) -> (std::process::Child, Said) {
+    let mut child = h.spawn(args);
+    let pipe = child
+        .stderr
+        .take()
+        .expect("the stderr of the command is a pipe");
+    let said = Said::of(pipe);
+    h.until(
+        "the wait says why its job does not start",
+        Duration::from_secs(30),
+        || said.has("fairq: waits for "),
+    );
+    (child, said)
 }
 
 /// Starts `fairq run` on a paused queue and waits until it says why its job waits. The id file,
