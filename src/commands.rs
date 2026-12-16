@@ -34,6 +34,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: a kill that worked says `received the kill`, also true for a job stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-09: Ctrl-C on fairq run prints a refusal of its cancel that is not about the state of the job (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-13: the comment in run() names the signals that the ownership of a job does not cover (issue #341).
+// Modified by the local-resource-coordinator fork, 2026-12-14: fairq run catches signals before its Submit, and the Submit carries the ownership of the job; a debug build can pause it after the Submit, for the tests (issue #347).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -254,6 +255,7 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
     let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
         submitter: crate::sys::submitter_chain(),
+        owned: false,
     });
     match answer {
         Ok(Response::Submitted {
@@ -313,7 +315,7 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
             Ok(0)
         }
         // response-fallback: end_without_a_job reads the fault, and report_for_a_job the error
-        other => end_without_a_job(other, asked, keyed, args.id_file.as_ref()),
+        other => end_without_a_job(other, asked, keyed, false, args.id_file.as_ref()),
     }
 }
 
@@ -735,6 +737,7 @@ fn submit_each_line(args: cli::SubmitArgs) -> Result<i32> {
         let answer = client.call(&Request::Submit {
             spec: Box::new(spec),
             submitter: crate::sys::submitter_chain(),
+            owned: false,
         });
 
         match answer {
@@ -5876,6 +5879,7 @@ fn submit_the_stages(
         let answer = client.call(&Request::Submit {
             spec: Box::new(spec),
             submitter: crate::sys::submitter_chain(),
+            owned: false,
         });
         match answer {
             Ok(Response::Submitted {
@@ -6200,7 +6204,12 @@ extern "C" fn on_interrupt(_signal: libc::c_int) {
     RUN_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Catches SIGINT and SIGTERM while a command streams the output of a job.
+/// Pauses `fairq run` after the answer to its Submit, in milliseconds, or until it caught a
+/// signal. **This variable exists for the tests of fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const PAUSE_AFTER_SUBMIT: &str = "FAIRQ_TEST_PAUSE_AFTER_SUBMIT_MS";
+
+/// Catches SIGINT and SIGTERM for `fairq run`, from before its Submit, and for `status --follow`.
 ///
 /// `fairq run` stops its own job with them. `fairq status --follow` did not start
 /// the job, so it stops its wait only, and `stream_until_done` knows the
@@ -6241,9 +6250,9 @@ fn catch_run_signals() {
 /// job its own process group, inside the session of the supervisor, so a signal
 /// to the process group of this command never reaches the job.
 ///
-/// A hangup, such as a terminal that closes, and a SIGKILL therefore do not
-/// stop the job. It continues, and `fairq list` finds it. Use `fairq submit` for
-/// work that must live longer than the command that starts it.
+/// A hangup, such as a terminal that closes, and a SIGKILL therefore do not stop a
+/// job that started: `fairq list` finds it. The coordinator cancels a job that still
+/// waits. Use `fairq submit` for work that must live longer than its command.
 pub fn run(args: cli::RunArgs) -> Result<i32> {
     // Name the command that the READER typed. `fairq submit --follow` is this
     // same command in a longer form, and a message about `fairq run` names a
@@ -6349,7 +6358,7 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
     //
     // This message names no id, because the job has none yet. It gives the way
     // to find one instead.
-    let owns_jobs = coordinator_owns_jobs(&mut client)?;
+    let (owns_jobs, at_submit) = coordinator_owns_jobs(&mut client)?;
     if !owns_jobs {
         eprintln!(
             "fairq: this coordinator keeps a job that waits, when this command stops without \
@@ -6360,10 +6369,14 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
         );
     }
 
+    // Catch Ctrl-C BEFORE the job can exist, and stop the job with it (#347).
+    catch_run_signals();
+
     let (asked, keyed) = (spec.id, spec.dedupe_key.is_some());
     let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
         submitter: crate::sys::submitter_chain(),
+        owned: at_submit,
     });
     let (id, deduplicated) = match answer {
         Ok(Response::Submitted {
@@ -6377,8 +6390,25 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
             (id, deduplicated)
         }
         // response-fallback: end_without_a_job reads the fault, and report_for_a_job the error
-        other => return end_without_a_job(other, asked, keyed, args.submit.id_file.as_ref()),
+        other => {
+            let id_file = args.submit.id_file.as_ref();
+            return end_without_a_job(other, asked, keyed, at_submit, id_file);
+        }
     };
+
+    // A test holds the command here, before the line of its id (#347); a release build
+    // has no such switch. A signal that the command caught ends the pause.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(PAUSE_AFTER_SUBMIT)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        eprintln!("fairq pauses {ms} ms after its Submit because {PAUSE_AFTER_SUBMIT} is set");
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end && !RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     // ALWAYS SAY THE ID. This command writes the output of the job on stdout,
     // so the id has no other place to go, and a caller that loses this command
@@ -6386,18 +6416,10 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
     // and it cannot mix with the output of the job.
     say_the_id_and_write_the_file(id, args.submit.id_file.as_ref());
 
-    // Catch Ctrl-C, and stop the job with it.
-    //
-    // Without this, Ctrl-C would stop this command and leave the job in the
-    // queue. A user expects Ctrl-C to stop the work, because `fairq run` looks
-    // like the command that it replaces.
-    catch_run_signals();
-
-    // Give the job to this connection, so the coordinator cancels it when this
-    // command stops without notice: SIGKILL runs no code here, and the kernel
-    // closes the connection. A signal that ends this command before it sends
-    // this request leaves a job that waits with no owner (#347).
-    if owns_jobs && !deduplicated {
+    // A coordinator that reads no ownership in the Submit gets it here, so it cancels the
+    // job when this command stops without notice. Beside such a coordinator only, a SIGKILL
+    // before this request leaves a job that waits with no owner (#347).
+    if owns_jobs && !at_submit && !deduplicated {
         own_the_job(&mut client, id);
     }
 
@@ -6488,7 +6510,7 @@ fn ownership_message(id: uuid::Uuid, answer: &OwnershipAnswer) -> Option<String>
     Some(format!("{first}\n{remedy}"))
 }
 
-/// True when the coordinator cancels the job of a command that stopped.
+/// Whether the coordinator cancels the job of a command that stopped: (`own-job`, `own-at-submit`).
 ///
 /// This question comes BEFORE the submit, so the answer is honest: a message
 /// after the submit describes a job that is already in the queue, and it can
@@ -6499,9 +6521,10 @@ fn ownership_message(id: uuid::Uuid, answer: &OwnershipAnswer) -> Option<String>
 /// typed `fairq run` and asked for a job, so a refusal would take the work away
 /// to protect the cleanup of the work. Ctrl-C and SIGTERM still stop the job,
 /// and only a stop that this command cannot catch loses the rule.
-fn coordinator_owns_jobs(client: &mut Client) -> Result<bool> {
+fn coordinator_owns_jobs(client: &mut Client) -> Result<(bool, bool)> {
     let (have, _, _) = coordinator_capabilities(client)?;
-    Ok(have.iter().any(|n| n == "own-job"))
+    let can = |name: &str| have.iter().any(|n| n == name);
+    Ok((can("own-job"), can("own-at-submit")))
 }
 
 /// Stops the job of this `fairq run`, after Ctrl-C or after a SIGTERM.
@@ -6754,8 +6777,8 @@ fn status_without_the_coordinator(
             // A coordinator that did not answer is not one that refuses. Keep the job in both
             // cases, which is the safe direction, and say which of the two it was (#261).
             match coordinator_owns_jobs(client) {
-                Ok(true) => own_the_job(client, id),
-                Ok(false) => eprintln!(
+                Ok((true, _)) => own_the_job(client, id),
+                Ok((false, _)) => eprintln!(
                     "fairq: this coordinator keeps the job {id} after this command stops.\n\
                      fairq: Ctrl-C and SIGTERM still stop it. After a stop that this command \
                      cannot catch, run `fairq cancel {id}`."
@@ -6928,6 +6951,7 @@ pub fn rerun(args: cli::RerunArgs) -> Result<i32> {
     let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
         submitter: crate::sys::submitter_chain(),
+        owned: false,
     });
     match answer {
         Ok(Response::Submitted {
@@ -6951,7 +6975,7 @@ pub fn rerun(args: cli::RerunArgs) -> Result<i32> {
             Ok(0)
         }
         // response-fallback: end_without_a_job reads the fault, and report_for_a_job the error
-        other => end_without_a_job(other, asked, false, args.id_file.as_ref()),
+        other => end_without_a_job(other, asked, false, false, args.id_file.as_ref()),
     }
 }
 
@@ -7307,11 +7331,12 @@ fn end_without_a_job(
     end: Result<Response>,
     id: uuid::Uuid,
     keyed: bool,
+    owned: bool,
     id_file: Option<&std::path::PathBuf>,
 ) -> Result<i32> {
     let how = Stopped::of(&end);
     if how.in_doubt() {
-        eprint!("{}", a_job_in_doubt_text(how, id, keyed));
+        eprint!("{}", a_job_in_doubt_text(how, id, keyed, owned));
         if let Some(path) = id_file {
             eprintln!(
                 "fairq: the coordinator did not confirm the job, so fairq wrote no id file.\n{}",
@@ -7323,16 +7348,24 @@ fn end_without_a_job(
 }
 
 /// Says that one job can be in the queue, and gives the commands that show and stop it.
-fn a_job_in_doubt_text(how: Stopped, id: uuid::Uuid, keyed: bool) -> String {
+fn a_job_in_doubt_text(how: Stopped, id: uuid::Uuid, keyed: bool, owned: bool) -> String {
     let head = match how {
         Stopped::Misanswered => "the coordinator gave an answer of another kind",
         _ => "fairq has no answer",
+    };
+    // A Submit that carried the ownership: a coordinator that took it has it (#347).
+    let ends = match (owned, how) {
+        (true, Stopped::Unanswered) => {
+            "ends here. If the coordinator received the job, it cancels it while it still waits; \
+             a job that already started keeps running, and fairq list shows it"
+        }
+        _ => "ends here and does not stop that job",
     };
     // The coordinator writes the record before the answer, so the job can be there.
     let mut text = format!(
         "fairq: {head} for the job {id}, so that job may be in the queue: fairq does not know \
          whether the coordinator took it.\n\
-         fairq: this command ends here and does not stop that job. Run `fairq status {id}` to \
+         fairq: this command {ends}. Run `fairq status {id}` to \
          see whether it is there, and `fairq cancel {id}` or `fairq kill {id}` to stop it.\n"
     );
     if keyed {

@@ -73,6 +73,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-12: the rows that signal fairq run wait until it owns its job (issue #341).
 // Modified by the local-resource-coordinator fork, 2026-12-13: the drain row reads the seconds of a silent coordinator as a measured time, not as the ceiling (issue #279).
 // Modified by the local-resource-coordinator fork, 2026-12-14: the rows that signal fairq wait first read a queue reason, which only its wait writes (issue #348).
+// Modified by the local-resource-coordinator fork, 2026-12-14: rows for a signal that meets fairq run before it says the id of its job, and for the ownership that a Submit carries (issue #347).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -11952,8 +11953,8 @@ fn a_fairq_wait_that_says(h: &Harness, args: &[&str]) -> (std::process::Child, S
     (child, said)
 }
 
-/// Starts `fairq run` on a paused queue and waits until it says why its job waits. The id file,
-/// and the notice of the submit about the pause, come before the command owns its job.
+/// Starts `fairq run` on a paused queue and waits until it says why its job waits: only its
+/// wait loop says that, after the command caught signals and owned its job (#341, #347).
 fn a_fairq_run_that_owns_a_job_that_waits(h: &Harness) -> (std::process::Child, String, Said) {
     h.ok(&["pause", "queue"]);
     let job = ["--cpu", "1", "--mem", "64MB", "--", "true"];
@@ -27750,6 +27751,9 @@ enum Fault {
     EmptyFound,
     /// A refusal after 1.5 s: past a `--timeout 1s`, inside the 2 s read limit of a wait.
     LateRefuse,
+    /// A refusal once the file `gate` is in the root of the coordinator: the row holds the
+    /// request for as long as it needs, and no time of its own decides (#347).
+    RefuseAtTheGate,
     /// `Close`, but a request that arrives between these two times, counted from the start of
     /// the coordinator of the test, gets its answer.
     CloseOutside(Duration, Duration),
@@ -27893,6 +27897,7 @@ impl ARecordingCoordinator {
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = requests.clone();
         let born = Instant::now();
+        let gate = root.join("gate");
         let met = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let record = |id: &str, name: &str| {
@@ -27920,6 +27925,7 @@ impl ARecordingCoordinator {
                 let finished = finished.clone();
                 let met = met.clone();
                 let takes = takes.clone();
+                let gate = gate.clone();
                 std::thread::spawn(move || {
                     let mut writer = stream.try_clone().unwrap();
                     for line in BufReader::new(stream).lines() {
@@ -27989,6 +27995,15 @@ impl ARecordingCoordinator {
                                 | Fault::InTurn(_) => return,
                                 Fault::LateRefuse => {
                                     std::thread::sleep(Duration::from_millis(1500));
+                                    serde_json::json!({
+                                        "result": "error", "kind": "internal",
+                                        "message": Self::REFUSAL,
+                                    })
+                                }
+                                Fault::RefuseAtTheGate => {
+                                    while !gate.exists() {
+                                        std::thread::sleep(Duration::from_millis(20));
+                                    }
                                     serde_json::json!({
                                         "result": "error", "kind": "internal",
                                         "message": Self::REFUSAL,
@@ -32331,6 +32346,7 @@ fn a_pipeline_that_could_not_send_a_stage_does_not_say_that_it_may_be_in_the_que
 #[test]
 fn a_submit_with_no_answer_names_the_job_that_may_be_in_the_queue() {
     const CAPS: &[&str] = &["resolve", "query", "groups", "own-job", "dedupe"];
+    const OWNED: &[&str] = &["own-job", "own-at-submit"];
     const SUBMIT: &[&str] = &["submit"];
     const CAPABILITIES: &[&str] = &["capabilities"];
     const SECOND: Fault = Fault::InTurn(&[None, Some(Fault::LastWords)]);
@@ -32355,10 +32371,11 @@ fn a_submit_with_no_answer_names_the_job_that_may_be_in_the_queue() {
     let again = ["rerun", "--id-file", &earlier_arg, "build"];
     let keyed = ["submit", "--dedupe-key", "k", "--", "true"];
     // The row, the command, and how its submit ends.
-    let rows: [(&str, &[&str], &str); 14] = [
+    let rows: [(&str, &[&str], &str); 15] = [
         ("submit", &submit, "lost"),
         ("wait", &wait, "lost"),
         ("run", &follow, "lost"),
+        ("runowned", &follow, "lost"),
         ("rerun", &again, "lost"),
         ("keyed", &keyed, "lost"),
         ("silent", &wait, "silent"),
@@ -32386,7 +32403,10 @@ fn a_submit_with_no_answer_names_the_job_that_may_be_in_the_queue() {
         let unsent = how.starts_with("unsent");
         std::fs::write(&earlier, "earlier\n").unwrap();
         let name = format!("jl{row}");
-        let c = ARecordingCoordinator::taking_work(&name, CAPS, refused, fault, None);
+        // One row meets a coordinator that reads the ownership in the Submit (#347).
+        let owned = row == "runowned";
+        let caps = if owned { OWNED } else { CAPS };
+        let c = ARecordingCoordinator::taking_work(&name, caps, refused, fault, None);
         let job = c.root.join("state/fairq/jobs");
         let job = job.join(ARecordingCoordinator::BUILD);
         std::fs::create_dir_all(&job).unwrap();
@@ -32437,6 +32457,10 @@ fn a_submit_with_no_answer_names_the_job_that_may_be_in_the_queue() {
         let remedy = lines.iter().position(has_each);
         if said.is_none() || remedy.is_none() || said > remedy || remedy > cause {
             fault("stderr must name the job that may be in the queue, then the commands for it");
+        }
+        let cancels = stderr.contains("If the coordinator received the job, it cancels it while");
+        if cancels != owned || stderr.contains("does not stop that job") == owned {
+            fault("only a run whose Submit carried the ownership says who cancels the job");
         }
         if stderr.contains("dedupe key") != (row == "keyed") {
             fault("only a command with a dedupe key says that the key can give another job");
@@ -32893,4 +32917,391 @@ fn an_abort_between_two_attempts_stops_the_job_before_the_next_attempt() {
         "{said}"
     );
     assert_the_job_stopped_before_its_next_attempt(&h, &id, &c, &was, seen);
+}
+
+/// The pause that the rows below ask of `fairq run` after its Submit. It ends at a signal that
+/// the command caught, so a row that ends sooner shows that the signal met the pause (#347).
+const THE_PAUSE_AFTER_THE_SUBMIT: Duration = Duration::from_secs(60);
+
+/// Starts `fairq <form> --id-file .. <rest>` with that pause, and waits for the word of the
+/// pause: the command then has the answer to its Submit and has not said the id (#347).
+fn a_fairq_command_that_pauses_after_its_submit(
+    h: &Harness,
+    form: &[&str],
+    rest: &[&str],
+) -> (std::process::Child, Said, PathBuf, Instant) {
+    use std::os::unix::process::CommandExt;
+
+    let id_file = h.root.join("paused.id");
+    let id_path = id_file.to_str().unwrap().to_string();
+    let pause = THE_PAUSE_AFTER_THE_SUBMIT.as_millis().to_string();
+    let mut cmd = h.command(&[form, &["--id-file", &id_path][..], rest].concat());
+    cmd.env("FAIRQ_TEST_PAUSE_AFTER_SUBMIT_MS", pause)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // A test run that ignores SIGHUP (under nohup) hands that on, and a hangup would then judge
+    // nothing: the command gets the default action back.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let began = Instant::now();
+    let mut child = cmd.spawn().expect("fairq did not start");
+    let pipe = child
+        .stderr
+        .take()
+        .expect("the stderr of the command is a pipe");
+    let said = Said::of(pipe);
+    h.until(
+        "the command pauses after its Submit",
+        Duration::from_secs(30),
+        || said.has("FAIRQ_TEST_PAUSE_AFTER_SUBMIT_MS is set"),
+    );
+    (child, said, id_file, began)
+}
+
+/// The id of the job with the name `paused`: the Submit was answered, so the coordinator lists it.
+fn the_job_of_the_paused_command(h: &Harness) -> String {
+    let jobs = h.list_json();
+    let job = jobs.iter().find(|j| j["name"] == "paused");
+    let id = job.expect("the coordinator lists the job")["id"].as_str();
+    id.unwrap().to_string()
+}
+
+/// Waits for the end of a command that a caught signal met in its pause, and gives what it said.
+fn the_end_of_a_paused_command(
+    child: std::process::Child,
+    said: Said,
+    began: Instant,
+    what: &str,
+) -> (Output, String) {
+    let out = wait_run(child, what);
+    let said = said.whole();
+    // Only a signal that the command caught ends the pause before its time.
+    assert!(
+        began.elapsed() < THE_PAUSE_AFTER_THE_SUBMIT,
+        "the signal did not meet the pause ({what}): {said}"
+    );
+    (out, said)
+}
+
+/// A budget of one core, and a job that holds it.
+fn a_queue_that_a_blocker_holds(name: &str) -> (Harness, String) {
+    let h = Harness::new(name, "[budget]\ncpu = \"1\"\n");
+    let blocker = h.submit(&["submit", "--cpu", "1", "--mem", "64MB", "--", "sleep", "60"]);
+    h.until("the blocker operates", Duration::from_secs(30), || {
+        h.state_of(&blocker) == "running"
+    });
+    (h, blocker)
+}
+
+/// Ctrl-C that meets `fairq run` before the line that says the id takes the job out of the queue,
+/// and the command says so and gives 125, as for a Ctrl-C that comes later (#347).
+#[test]
+fn ctrl_c_before_fairq_run_says_the_id_removes_the_job_from_the_queue() {
+    let (h, blocker) = a_queue_that_a_blocker_holds("pauseint");
+    let job = [
+        "--name", "paused", "--cpu", "1", "--mem", "64MB", "--", "true",
+    ];
+    let (child, said, _, began) = a_fairq_command_that_pauses_after_its_submit(&h, &["run"], &job);
+    let id = the_job_of_the_paused_command(&h);
+    assert_eq!(h.state_of(&id), "queued");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+
+    let (out, said) = the_end_of_a_paused_command(child, said, began, "Ctrl-C before the id line");
+    assert_eq!(
+        out.status.code(),
+        Some(125),
+        "a job that left the queue gives 125: {said:?}"
+    );
+    assert!(
+        said.contains(&format!("fairq: job {id}")) && said.contains("this command removed the job"),
+        "`fairq run` must say the id and that IT removed the job: {said}"
+    );
+    assert_eq!(h.state_of(&id), "cancelled", "{said}");
+    h.ok(&["kill", &blocker]);
+}
+
+/// A SIGTERM that meets `fairq run` before the line that says the id stops a job that started
+/// at once, and the command says so and gives 125 (#347).
+#[test]
+fn a_sigterm_before_fairq_run_says_the_id_stops_a_job_that_started() {
+    let h = Harness::with_default_config("pauseterm");
+    let job = ["--name", "paused", "--", TESTJOB, "sleep", "60"];
+    let (child, said, _, began) = a_fairq_command_that_pauses_after_its_submit(&h, &["run"], &job);
+    let id = the_job_of_the_paused_command(&h);
+    h.until("the job starts", Duration::from_secs(30), || {
+        h.has_started(&id)
+    });
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+
+    let (out, said) = the_end_of_a_paused_command(child, said, began, "SIGTERM before the id line");
+    assert_eq!(
+        out.status.code(),
+        Some(125),
+        "a job that this command stopped gives 125: {said:?}"
+    );
+    assert!(
+        said.contains(&format!("fairq: job {id}")) && said.contains("this command stopped the job"),
+        "`fairq run` must say the id and that IT stopped the job: {said}"
+    );
+    assert_eq!(h.state_of(&id), "killed", "{said}");
+}
+
+/// Ctrl-C that meets `fairq run` before the line that says the id of a job that a dedupe key
+/// gave stops the wait only: the job is the work of another command (#347).
+#[test]
+fn ctrl_c_before_fairq_run_says_the_id_of_a_job_that_a_key_gave_stops_the_wait_only() {
+    let (h, blocker) = a_queue_that_a_blocker_holds("pausekey");
+    let key = ["--dedupe-key", "shared"];
+    let job = ["--cpu", "1", "--mem", "64MB", "--", "sleep", "5"];
+    let job = [&key[..], &job[..]].concat();
+    let theirs = h.submit(&[&["submit"][..], &job[..]].concat());
+    let (child, said, _, began) = a_fairq_command_that_pauses_after_its_submit(&h, &["run"], &job);
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+
+    let (out, said) =
+        the_end_of_a_paused_command(child, said, began, "Ctrl-C before the id of a keyed job");
+    assert_eq!(out.status.code(), Some(122), "the wait stopped: {said:?}");
+    assert!(
+        said.contains(&format!("this wait stops. The job {theirs} continues")),
+        "`fairq run` must say that the job continues: {said}"
+    );
+    assert_eq!(h.state_of(&theirs), "queued", "{said}");
+    h.ok(&["cancel", &theirs]);
+    h.ok(&["kill", &blocker]);
+}
+
+/// Ctrl-C while the Submit of `fairq run` is in flight does not end the command: it reads the
+/// answer, and a Submit that is refused ends it with the refusal and the fault code (#347).
+#[test]
+fn ctrl_c_while_the_submit_of_fairq_run_is_in_flight_waits_for_its_answer() {
+    const CAPS: &[&str] = &["own-job", "own-at-submit"];
+    const SUBMIT: &[&str] = &["submit"];
+    // This coordinator holds the Submit until the row makes the file `gate`, and then refuses it.
+    let fault = Fault::RefuseAtTheGate;
+    let c = ARecordingCoordinator::refusing_after("flight", CAPS, SUBMIT, None, fault);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fairq"));
+    cmd.args(["run", "--", "true"]);
+    isolate(&mut cmd, &c.root, &c.root.join("peers"));
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("fairq did not start");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !c.ops().iter().any(|op| op == "submit") {
+        assert!(
+            Instant::now() < deadline,
+            "no Submit arrived: {:?}",
+            c.ops()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The signal is there before an answer is: a command that it ends never reads the refusal.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let ended = child.try_wait().unwrap();
+    assert!(ended.is_none(), "the signal ended the command: {ended:?}");
+    std::fs::write(c.root.join("gate"), "").unwrap();
+
+    let out = wait_run(child, "Ctrl-C while the Submit is in flight");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(121), "{err}");
+    assert!(err.contains(ARecordingCoordinator::REFUSAL), "{err}");
+}
+
+/// The body of the three tests below: a stop that the command cannot catch, between the answer
+/// to its Submit and the line that says the id, cancels the job that waits (#347).
+fn a_stop_before_the_id_line_cancels_a_job_that_waits(name: &str, form: &[&str], signal: i32) {
+    let (h, blocker) = a_queue_that_a_blocker_holds(name);
+    let job = [
+        "--name", "paused", "--cpu", "1", "--mem", "64MB", "--", "true",
+    ];
+    let (mut child, said, id_file, _) =
+        a_fairq_command_that_pauses_after_its_submit(&h, form, &job);
+    let id = the_job_of_the_paused_command(&h);
+    assert_eq!(h.state_of(&id), "queued");
+    unsafe { libc::kill(child.id() as i32, signal) };
+    child.wait().unwrap();
+    // No line of the id and no id file: the command never came to a step after its pause.
+    let said = said.whole();
+    assert!(
+        !said.contains(&format!("fairq: job {id}")) && !id_file.exists(),
+        "the command passed the line that says its id: {said:?}"
+    );
+
+    h.until(
+        "the coordinator cancels the job of a command that stopped before it said the id",
+        Duration::from_secs(30),
+        || h.state_of(&id) == "cancelled",
+    );
+    let status = h.status_json(&id);
+    assert!(
+        status["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("the command that started this job stopped"),
+        "the record must say why fairq cancelled the job: {status}"
+    );
+    h.ok(&["kill", &blocker]);
+}
+
+#[test]
+fn a_kill_of_fairq_run_before_it_says_the_id_cancels_a_job_that_waits() {
+    a_stop_before_the_id_line_cancels_a_job_that_waits("pausekill", &["run"], libc::SIGKILL);
+}
+
+#[test]
+fn a_kill_of_submit_with_follow_before_it_says_the_id_cancels_a_job_that_waits() {
+    let form = ["submit", "--follow"];
+    a_stop_before_the_id_line_cancels_a_job_that_waits("pausefollow", &form, libc::SIGKILL);
+}
+
+/// The hangup of a terminal that closes ends the command as a SIGKILL does: it catches neither.
+#[test]
+fn a_hangup_of_fairq_run_before_it_says_the_id_cancels_a_job_that_waits() {
+    a_stop_before_the_id_line_cancels_a_job_that_waits("pausehup", &["run"], libc::SIGHUP);
+}
+
+/// A Submit that says `owned` gives its job to its connection, so the job leaves the queue when
+/// the connection ends; one that a dedupe key answered with another job gives nothing (#347).
+#[test]
+fn an_owned_submit_leaves_the_queue_when_its_connection_ends() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let (h, blocker) = a_queue_that_a_blocker_holds("ownedraw");
+    let theirs = h.submit(&[
+        "submit",
+        "--dedupe-key",
+        "shared",
+        "--cpu",
+        "1",
+        "--mem",
+        "64MB",
+        "--",
+        "sleep",
+        "5",
+    ]);
+    let mine = uuid::Uuid::new_v4().to_string();
+
+    {
+        let socket = h.root.join("state/fairq/run/s");
+        let stream = std::os::unix::net::UnixStream::connect(&socket)
+            .unwrap_or_else(|e| panic!("no socket at {}: {e}", socket.display()));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut ask = |request: &serde_json::Value| {
+            writer.write_all(format!("{request}\n").as_bytes()).unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            json_of(&line)
+        };
+
+        // The key gives the job of another command, under its id.
+        let mut keyed = submit_request(&h, &theirs, &uuid::Uuid::new_v4().to_string());
+        keyed["owned"] = true.into();
+        let answer = ask(&keyed);
+        assert_eq!(answer["deduplicated"], true, "{answer}");
+        assert_eq!(answer["id"], theirs.as_str(), "{answer}");
+
+        // A job of its own, on the same connection.
+        let mut own = submit_request(&h, &theirs, &mine);
+        own["owned"] = true.into();
+        own["spec"]["dedupe_key"] = serde_json::Value::Null;
+        let answer = ask(&own);
+        assert_eq!(answer["result"], "submitted", "{answer}");
+        assert_eq!(answer["deduplicated"], false, "{answer}");
+        assert_eq!(h.state_of(&mine), "queued");
+    }
+
+    // The cancel of `mine` shows that the coordinator met the end of the connection.
+    h.until(
+        "the coordinator cancels the job that the closed connection owned",
+        Duration::from_secs(30),
+        || h.state_of(&mine) == "cancelled",
+    );
+    assert_eq!(
+        h.state_of(&theirs),
+        "queued",
+        "a Submit that the key answered with the job of another command owns nothing"
+    );
+
+    // An `owned` that is no boolean is a request that the coordinator cannot read: no job.
+    let mut unread = submit_request(&h, &theirs, &uuid::Uuid::new_v4().to_string());
+    unread["owned"] = "yes".into();
+    unread["spec"]["dedupe_key"] = serde_json::Value::Null;
+    let answer = raw_request(&h, &unread);
+    assert_eq!(answer["result"], "error", "{answer}");
+    assert_eq!(h.list_json().len(), 3, "the blocker and the two jobs above");
+    h.ok(&["cancel", &theirs]);
+    h.ok(&["kill", &blocker]);
+}
+
+/// What each command sends about the ownership of its job, to each kind of coordinator (#347):
+/// in the Submit where the coordinator reads it there, in `own_job` after it where it does not.
+#[test]
+fn the_ownership_goes_in_the_submit_to_a_coordinator_that_reads_it_there() {
+    const AT_SUBMIT: &[&str] = &["own-job", "own-at-submit"];
+    const AFTER: &[&str] = &["own-job"];
+    const NEVER: &[&str] = &["locks", "retries"];
+    const RUN: &[&str] = &["run", "--", "true"];
+    // The row, the command, what the coordinator can do, whether the Submit says `owned`, and
+    // whether `own_job` follows on that connection.
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        bool,
+        bool,
+    );
+    let rows: [Row; 5] = [
+        ("run", RUN, AT_SUBMIT, true, false),
+        (
+            "follow",
+            &["submit", "--follow", "--", "true"],
+            AT_SUBMIT,
+            true,
+            false,
+        ),
+        ("older", RUN, AFTER, false, true),
+        ("earliest", RUN, NEVER, false, false),
+        ("submit", &["submit", "--", "true"], AT_SUBMIT, false, false),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (row, command, capabilities, owned, asks)) in rows.into_iter().enumerate() {
+        let name = format!("wire{n}");
+        let c = ARecordingCoordinator::that_starts_again(&name, capabilities, &[], Fault::Refuse);
+        let out = c.fairq(command);
+        let requests: Vec<serde_json::Value> = c
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // The first connection: it ends at the first `status`, which gets no answer.
+        let first: Vec<&serde_json::Value> = requests
+            .iter()
+            .take_while(|r| r["op"] != "status")
+            .collect();
+        let submits: Vec<bool> = first
+            .iter()
+            .filter(|r| r["op"] == "submit")
+            .map(|r| r["owned"] == true)
+            .collect();
+        let asked = first.iter().any(|r| r["op"] == "own_job");
+        if submits != [owned] || asked != asks {
+            wrong.push(format!(
+                "{row}: owned {submits:?}, own_job {asked}, ops {:?}, stderr: {}",
+                c.ops(),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

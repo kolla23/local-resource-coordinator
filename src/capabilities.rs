@@ -1,6 +1,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-17: the capability free-ids (issue #200).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-02: the refusal of a pipeline names each stage in the safe form (issue #305).
+// Modified by the local-resource-coordinator fork, 2026-12-14: the capability own-at-submit (issue #347).
 //! This module tells the CLI what the coordinator can do.
 //!
 //! # The fault that this module removes
@@ -196,6 +197,8 @@ pub const ALL: &[&str] = &[
     "learn",
     "locks",
     "max-queue-time",
+    // A field of `Submit`. A CLI that finds it missing sends `OwnJob` after the Submit.
+    "own-at-submit",
     "own-job",
     "pause",
     "pause-requests",
