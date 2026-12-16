@@ -4,6 +4,7 @@
 <!-- Modified by the local-resource-coordinator fork, 2026-11-03: no upstream CI, release or crates.io badges, the install section builds from the source, and the documentation link names docs/ (issue #100). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-03: the install section gives the clone address, and says that building needs Rust 1.85 or later (issue #118). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-14: a SIGKILL or a hangup of fairq run cancels a job that still waits (issue #347). -->
 
 fairq is an independently maintained fork of qex (https://github.com/stephenc/qex), Apache-2.0.
 
@@ -136,9 +137,10 @@ job, `fairq run` gives 125 in place of it.
 
 `fairq run` ties the job to that command, but only for the stops that it can
 catch. Ctrl-C stops the job, and a SIGTERM on `fairq run` stops the job. A
-SIGKILL, and the hangup that a terminal sends when it closes, do not reach the
-job: it continues, and `fairq list` finds it. Use `fairq submit` for anything you
-might come back to.
+SIGKILL, and the hangup that a terminal sends when it closes, do not reach a job
+that already started: it continues, and `fairq list` finds it. A job that still
+waits in the queue is cancelled. Use `fairq submit` for anything you might come
+back to.
 
 Driving many jobs at one time? Read one stream in place of a loop that asks
 about each job:

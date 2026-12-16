@@ -1,6 +1,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-17: the FreeIds request and its answer (issue #200).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the note on `signalled` names a job stopped between two attempts (issue #329).
+// Modified by the local-resource-coordinator fork, 2026-12-14: the field `owned` of Submit (issue #347).
 //! This module defines the messages between the CLI and the coordinator.
 //!
 //! Each message is one JSON object on one line. This format is simple to read
@@ -53,10 +54,14 @@ pub enum Request {
         /// job is outside every context.
         #[serde(default)]
         submitter: Vec<crate::job::Ancestor>,
+        /// True when the connection that sends this request owns the job that it makes, as
+        /// after `OwnJob`, from the moment the job exists (#347). Only under `own-at-submit`.
+        #[serde(default)]
+        owned: bool,
     },
     /// Says that this connection owns a job until the job starts.
     ///
-    /// `fairq run` sends this for the job that it started. Such a job has one
+    /// `fairq run` sends this where its Submit carried no ownership. Its job has one
     /// reader, and that reader is the command itself. When the command stops,
     /// the coordinator cancels the job while the job still waits, so that no
     /// job keeps a place in the queue for a reader that went away.

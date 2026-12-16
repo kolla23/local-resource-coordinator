@@ -12,6 +12,7 @@ description: Run a long local task (a build, a test suite, a training run, a dat
 <!-- Modified by the local-resource-coordinator fork, 2026-12-01: the stages of a pipeline are all in the queue from the first moment when the command gives 0 (issue #295). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run (issue #303). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-07: the row for 125 names the job that answers a kill with an exit code (issue #321). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-14: a SIGKILL or a hangup of fairq run cancels a job that still waits (issue #347). -->
 
 # fairq — run long tasks and wait for them correctly
 
@@ -107,7 +108,9 @@ carries the result.
 `fairq run` ties the job to the command: Ctrl-C and SIGTERM stop the **job**.
 Every other command in the table watches the job and never stops it — Ctrl-C
 there gives 122 and the job continues. A SIGKILL, and the hangup of a terminal
-that closes, never stop a job; `fairq list` finds it and `fairq kill <id>` stops it.
+that closes, never stop a job that already started; `fairq list` finds it and
+`fairq kill <id>` stops it. A job of `fairq run` or `fairq submit --follow` that
+still waits in the queue is cancelled then.
 
 `fairq wait A B C` waits for all three and writes one line for each.
 `fairq wait --next A B C` returns when the **next** job stops — **one time**. The

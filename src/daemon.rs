@@ -18,6 +18,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-04: a KillMany stops in lifecycle::kill_many: every pipeline or fan-out of the request leaves the queue under one lock before any signal (issue #315).
 // Modified by the local-resource-coordinator fork, 2026-12-09: a cancel writes the record first, under the lock, and a record that fairq could not write leaves the job in the queue, with a refusal (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-10: a CancelMany stops in lifecycle::cancel_many: every job of the request leaves the queue under one lock (issue #339).
+// Modified by the local-resource-coordinator fork, 2026-12-14: a Submit that says `owned` gives its job to its connection (issue #347).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -2129,6 +2130,9 @@ fn serve(coord: Arc<Coordinator>, stream: UnixStream) -> Result<()> {
             break;
         }
 
+        // A Submit that says `owned` gives its job to THIS connection, below: the job has
+        // its owner from the request that makes it, before the answer goes out (#347).
+        let owns = matches!(&parsed, Ok(Request::Submit { owned: true, .. }));
         let response = match parsed {
             // The ownership belongs to THIS connection, so this request cannot
             // go to `handle`, which knows nothing about the connection.
@@ -2146,6 +2150,17 @@ fn serve(coord: Arc<Coordinator>, stream: UnixStream) -> Result<()> {
                 format!("fairq could not read this request: {e}"),
             ),
         };
+        if owns {
+            // response-fallback: a refusal, and the job of another command, give no ownership
+            if let Response::Submitted {
+                id,
+                deduplicated: false,
+                ..
+            } = &response
+            {
+                owned.ids.push(*id);
+            }
+        }
 
         let mut text = serde_json::to_string(&response).context("writing the answer")?;
         text.push('\n');
@@ -2176,7 +2191,10 @@ fn handle(coord: &Arc<Coordinator>, request: Request, peer: Option<i32>) -> Resp
                 .map(|s| s.to_string())
                 .collect(),
         },
-        Request::Submit { spec, submitter } => handle_submit(coord, *spec, submitter),
+        // `serve` reads `owned`: the ownership belongs to a connection.
+        Request::Submit {
+            spec, submitter, ..
+        } => handle_submit(coord, *spec, submitter),
         Request::List => {
             // Every record, as an earlier CLI expects. The jobs that stopped
             // come from the disk, so this answer is slow on a queue with a long
