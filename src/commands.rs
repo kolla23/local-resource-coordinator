@@ -34,6 +34,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: a kill that worked says `received the kill`, also true for a job stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-09: Ctrl-C on fairq run prints a refusal of its cancel that is not about the state of the job (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-13: the comment in run() names the signals that the ownership of a job does not cover (issue #341).
+// Modified by the local-resource-coordinator fork, 2026-12-14: fairq run catches signals before its Submit; a debug build can pause it after the Submit, for the tests (issue #347).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -6200,7 +6201,12 @@ extern "C" fn on_interrupt(_signal: libc::c_int) {
     RUN_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Catches SIGINT and SIGTERM while a command streams the output of a job.
+/// Pauses `fairq run` after the answer to its Submit, in milliseconds, or until it caught a
+/// signal. **This variable exists for the tests of fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const PAUSE_AFTER_SUBMIT: &str = "FAIRQ_TEST_PAUSE_AFTER_SUBMIT_MS";
+
+/// Catches SIGINT and SIGTERM for `fairq run`, from before its Submit, and for `status --follow`.
 ///
 /// `fairq run` stops its own job with them. `fairq status --follow` did not start
 /// the job, so it stops its wait only, and `stream_until_done` knows the
@@ -6360,6 +6366,9 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
         );
     }
 
+    // Catch Ctrl-C BEFORE the job can exist, and stop the job with it (#347).
+    catch_run_signals();
+
     let (asked, keyed) = (spec.id, spec.dedupe_key.is_some());
     let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
@@ -6380,18 +6389,25 @@ pub fn run(args: cli::RunArgs) -> Result<i32> {
         other => return end_without_a_job(other, asked, keyed, args.submit.id_file.as_ref()),
     };
 
+    // A test holds the command here, before the line of its id (#347); a release build
+    // has no such switch. A signal that the command caught ends the pause.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(PAUSE_AFTER_SUBMIT)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        eprintln!("fairq pauses {ms} ms after its Submit because {PAUSE_AFTER_SUBMIT} is set");
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end && !RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     // ALWAYS SAY THE ID. This command writes the output of the job on stdout,
     // so the id has no other place to go, and a caller that loses this command
     // has no handle for a job that continues. One line on stderr costs nothing
     // and it cannot mix with the output of the job.
     say_the_id_and_write_the_file(id, args.submit.id_file.as_ref());
-
-    // Catch Ctrl-C, and stop the job with it.
-    //
-    // Without this, Ctrl-C would stop this command and leave the job in the
-    // queue. A user expects Ctrl-C to stop the work, because `fairq run` looks
-    // like the command that it replaces.
-    catch_run_signals();
 
     // Give the job to this connection, so the coordinator cancels it when this
     // command stops without notice: SIGKILL runs no code here, and the kernel
