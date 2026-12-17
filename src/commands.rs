@@ -35,6 +35,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-09: Ctrl-C on fairq run prints a refusal of its cancel that is not about the state of the job (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-13: the comment in run() names the signals that the ownership of a job does not cover (issue #341).
 // Modified by the local-resource-coordinator fork, 2026-12-14: fairq run catches signals before its Submit, and the Submit carries the ownership of the job; a debug build can pause it after the Submit, for the tests (issue #347).
+// Modified by the local-resource-coordinator fork, 2026-12-17: Ctrl-C on fairq run says a stop that the coordinator refused for the state of a job that has not ended (issue #335).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -6544,23 +6545,19 @@ fn stop_own_job(client: &mut Client, id: uuid::Uuid) -> bool {
     });
 
     let answer = match answer {
-        // The coordinator refuses a kill for four reasons, and only ONE of them
-        // wants a cancel: the job waits in the queue, so it has no process.
-        // The other three are short moments in the life of a job — the job
-        // stopped, the job starts now, or its process left between the two
-        // calls. Read the state, and cancel the queued job only.
-        //
-        // Without this test, a Ctrl-C at the end of a job that succeeded gave
-        // the user the message of a cancel that the coordinator refused, which
-        // named a job that had already stopped.
+        // Only a job that waits in the queue wants a cancel: it has no process. Read the state,
+        // and cancel that job only; every other refusal is said, unless the job ended (#335).
         Ok(Response::Error {
             kind: ErrorKind::WrongState,
-            ..
+            message,
         }) => match client.call(&Request::Status { id }) {
             Ok(Response::Status { status }) if status.state == JobState::Queued => {
                 client.call(&Request::Cancel { id })
             }
-            // Say nothing here: one true sentence is enough.
+            Ok(Response::Status { status }) => {
+                say_a_refused_stop(id, status.state, &message);
+                return false;
+            }
             // response-fallback: the next turn of the loop reads the state and reports it
             _ => return false,
         },
@@ -6582,16 +6579,37 @@ fn stop_own_job(client: &mut Client, id: uuid::Uuid) -> bool {
             );
             false
         }
-        // The refusal of the cancel. One about the state is a short moment of the job; every
-        // other one says why the job stays in the queue (#322).
+        // The refusal of the cancel. One about the state is said unless the job ended (#335);
+        // every other one says why the job stays in the queue (#322).
         Ok(Response::Error { message, kind }) => {
             if kind != ErrorKind::WrongState {
                 eprintln!("fairq: {message}");
+                return false;
+            }
+            // response-fallback: the next turn of the loop reads the state and reports it
+            if let Ok(Response::Status { status }) = client.call(&Request::Status { id }) {
+                say_a_refused_stop(id, status.state, &message);
             }
             false
         }
         Ok(_) => true,
     }
+}
+
+/// Says that the coordinator refused the stop of a job, unless the job ended: Ctrl-C at the end
+/// of a job must not print a refusal that names a job that already stopped (#335).
+fn say_a_refused_stop(id: uuid::Uuid, state: JobState, message: &str) {
+    if state.is_terminal() {
+        return;
+    }
+    eprintln!(
+        "fairq: the coordinator did not stop the job {id}, which is now `{state}`. It answered: \
+         {message}\n\
+         fairq: this command still waits for the job. Press Ctrl-C again to ask again, or use \
+         `fairq kill {id}`, or `fairq cancel {id}` for a job that waits. If the job operates and \
+         the answer stays the same, fairq cannot stop this job: end its processes yourself. Do \
+         not start this command again: that submits a second job."
+    );
 }
 
 /// Writes the output of a job as it arrives, until the job stops.
