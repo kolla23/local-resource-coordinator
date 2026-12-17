@@ -74,6 +74,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-13: the drain row reads the seconds of a silent coordinator as a measured time, not as the ceiling (issue #279).
 // Modified by the local-resource-coordinator fork, 2026-12-14: the rows that signal fairq wait first read a queue reason, which only its wait writes (issue #348).
 // Modified by the local-resource-coordinator fork, 2026-12-14: rows for a signal that meets fairq run before it says the id of its job, and for the ownership that a Submit carries (issue #347).
+// Modified by the local-resource-coordinator fork, 2026-12-17: rows for a Ctrl-C on fairq run whose stop the coordinator refuses for the state of the job; the coordinator of the test can give its job a life (issue #335).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -27745,6 +27746,8 @@ enum Fault {
     Earlier(&'static str),
     /// An error of the kind `no_such_job`, with the same words as a refusal.
     NoSuchJob,
+    /// An error of the kind `wrong_state`, with the same words as a refusal.
+    WrongState,
     /// A refusal, from a coordinator that holds each `wait` and never answers it.
     BesideAHeldWait,
     /// A `resolved` answer with no entry in `found`, whatever the handles.
@@ -27782,6 +27785,27 @@ enum Takes {
     Nothing,
     /// `submitted`, with the id of the request, after it removes this directory, if given.
     Work(Option<PathBuf>),
+    /// `submitted` as for `Work(None)`, and a `status` of that job: the state of the last pair
+    /// whose request arrived (`""` is the start), or the second value once `gate` is there.
+    Job(&'static [(&'static str, &'static str)], &'static str),
+}
+
+impl Takes {
+    /// The state of the job of a `Job`, after the requests `seen`; `open` says the gate is there.
+    fn state(&self, seen: &[String], open: bool) -> Option<&'static str> {
+        let Takes::Job(life, end) = self else {
+            return None;
+        };
+        let arrived = |op: &str| {
+            seen.iter()
+                .any(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["op"] == op)
+        };
+        let turn = life
+            .iter()
+            .rev()
+            .find(|(op, _)| op.is_empty() || arrived(op));
+        Some(if open { *end } else { turn?.1 })
+    }
 }
 
 /// A coordinator of the test that records each request, and that answers like
@@ -27876,6 +27900,19 @@ impl ARecordingCoordinator {
         Self::build(name, capabilities, refused, None, fault, false, takes)
     }
 
+    /// A coordinator that takes each `submit`, gives that job the life of [`Takes::Job`], and
+    /// answers each `kill` and each `cancel` with an error of the kind `wrong_state`.
+    fn refusing_each_stop(
+        name: &str,
+        life: &'static [(&'static str, &'static str)],
+        end: &'static str,
+    ) -> Self {
+        const CAPS: &[&str] = &["own-job", "own-at-submit"];
+        const STOPS: &[&str] = &["kill", "cancel"];
+        let takes = Takes::Job(life, end);
+        Self::build(name, CAPS, STOPS, None, Fault::WrongState, false, takes)
+    }
+
     fn build(
         name: &str,
         capabilities: &'static [&'static str],
@@ -27959,6 +27996,7 @@ impl ARecordingCoordinator {
                             && matches!(fault, Fault::LastWords);
                         let armed = armed && !last;
                         seen.lock().unwrap().push(line.clone());
+                        let lives = takes.state(&seen.lock().unwrap(), gate.exists());
                         let can = |c: &str| capabilities.contains(&c);
                         let info = |pid: i32, version: &str| {
                             serde_json::json!({
@@ -28017,6 +28055,10 @@ impl ARecordingCoordinator {
                                     serde_json::json!({ "result": "resolved", "found": [] })
                                 }
                                 Fault::Pid(pid) => info(pid, "0.0.0-dev+gfixture"),
+                                Fault::WrongState => serde_json::json!({
+                                    "result": "error", "kind": "wrong_state",
+                                    "message": Self::REFUSAL,
+                                }),
                                 Fault::NoSuchJob => serde_json::json!({
                                     "result": "error", "kind": "no_such_job",
                                     "message": Self::REFUSAL,
@@ -28027,7 +28069,7 @@ impl ARecordingCoordinator {
                                     "message": "fairq could not read this request",
                                 }),
                             },
-                            "submit" if matches!(takes, Takes::Work(_)) => {
+                            "submit" if !matches!(takes, Takes::Nothing) => {
                                 if let Takes::Work(Some(gone)) = &takes {
                                     std::fs::remove_dir_all(gone).ok();
                                 }
@@ -28051,6 +28093,14 @@ impl ARecordingCoordinator {
                                 "result": "capabilities", "names": capabilities,
                             }),
                             "list" => serde_json::json!({ "result": "jobs", "jobs": jobs }),
+                            "status" if lives.is_some() => {
+                                let mut job = record(request["id"].as_str().unwrap_or(""), "run");
+                                job["state"] = lives.into();
+                                if lives == Some("completed") {
+                                    job["exit_code"] = 0.into();
+                                }
+                                serde_json::json!({ "result": "status", "status": job })
+                            }
                             "status" => {
                                 let id = request["id"].as_str().unwrap_or("");
                                 match jobs.iter().find(|j| j["id"] == id) {
@@ -33301,6 +33351,174 @@ fn the_ownership_goes_in_the_submit_to_a_coordinator_that_reads_it_there() {
                 c.ops(),
                 String::from_utf8_lossy(&out.stderr)
             ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Ctrl-C on `fairq run` says that its job got no stop when the coordinator cannot confirm the
+/// group of the job, with the words of the coordinator, and the command waits on (#335).
+#[test]
+#[cfg(unix)]
+fn ctrl_c_on_fairq_run_says_when_the_coordinator_refuses_the_kill_of_its_job() {
+    let h = Harness::with_default_config("runrefusedkill");
+    let job = [
+        "--",
+        TESTJOB,
+        "print",
+        "the-job-began",
+        "--stderr",
+        "leave-group",
+        "sleep",
+        "60",
+    ];
+    let (child, id, said) = a_fairq_run_that_says(&h, &job, "the-job-began");
+    let pid = || h.status_json(&id)["pid"].as_i64().map(|p| p as i32);
+    h.until(
+        "the leader leaves its group",
+        Duration::from_secs(30),
+        || pid().is_some_and(|p| unsafe { libc::getpgid(p) } != p),
+    );
+    let leader = pid().expect("the record names the leader");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+
+    let refusal = format!(
+        "fairq: the coordinator did not stop the job {id}, which is now `running`. It answered: \
+         fairq could not confirm that the processes left in the group of the job {id} are its \
+         own, so it sent no signal. The log of the coordinator says why.\n\
+         fairq: this command still waits for the job. Press Ctrl-C again to ask again, or use \
+         `fairq kill {id}`, or `fairq cancel {id}` for a job that waits. If the job operates and \
+         the answer stays the same, fairq cannot stop this job: end its processes yourself. Do \
+         not start this command again: that submits a second job.\n"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !said.has(&refusal) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let state = h.state_of(&id);
+    // The test ends the job: its leader left the group, so fairq refuses each kill of it.
+    assert_eq!(unsafe { libc::kill(leader, libc::SIGKILL) }, 0);
+    let out = wait_run(child, "the job ended after a refused stop");
+    let err = said.whole();
+    assert!(
+        err.contains(&refusal),
+        "`fairq run` must name the refusal: {err}"
+    );
+    assert_eq!(state, "running", "no signal reached the job: {err}");
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(!err.contains("this command stopped the job"), "{err}");
+}
+
+/// Ctrl-C on `fairq run` names a kill or a cancel that the coordinator refuses for the state of
+/// the job, and says nothing of it for a job that ended (#335). No row here needs a race.
+#[test]
+fn ctrl_c_on_fairq_run_says_a_refused_stop_unless_its_job_ended() {
+    type Life = &'static [(&'static str, &'static str)];
+    // The life of the job, the last request of the stop, and the state that the line names.
+    let rows: [(&str, Life, &str, Option<&str>); 6] = [
+        ("killed", &[("", "running")], "kill", Some("running")),
+        (
+            "started",
+            &[("", "queued"), ("kill", "starting")],
+            "kill",
+            Some("starting"),
+        ),
+        (
+            "killended",
+            &[("", "running"), ("kill", "completed")],
+            "kill",
+            None,
+        ),
+        (
+            "operates",
+            &[("", "queued"), ("cancel", "running")],
+            "cancel",
+            Some("running"),
+        ),
+        ("requeued", &[("", "queued")], "cancel", Some("queued")),
+        (
+            "cancelended",
+            &[("", "queued"), ("cancel", "completed")],
+            "cancel",
+            None,
+        ),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    for (row, life, last, state) in rows {
+        let name = format!("rs{row}");
+        let c = ARecordingCoordinator::refusing_each_stop(&name, life, "completed");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fairq"));
+        cmd.args(["run", "--", "true"]);
+        isolate(&mut cmd, &c.root, &c.root.join("peers"));
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("fairq did not start");
+        // The reads of the state after the request `op`; of two, the second is the loop's.
+        let reads_after = |op: &str| {
+            let ops = c.ops();
+            let at = ops.iter().rposition(|o| o == op).unwrap_or(ops.len());
+            ops[at..].iter().filter(|o| *o == "status").count()
+        };
+        // The wait loop read the state, and the command caught signals before its Submit.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while reads_after("submit") == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        // The stop returned: the loop read the state again, or the command ended.
+        while reads_after(last) < 2
+            && child.try_wait().unwrap().is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(c.root.join("gate"), "").unwrap();
+        let out = wait_run(child, row);
+        let (err, ops) = (String::from_utf8_lossy(&out.stderr), c.ops());
+        let id = c.submitted()[0]["id"]
+            .as_str()
+            .unwrap_or("none")
+            .to_string();
+        let mut fault = |what: &str| {
+            wrong.push(format!(
+                "{row}: {what}: code {:?}, ops {ops:?}, stderr: {err:?}",
+                out.status.code()
+            ));
+        };
+        // The evidence that the stop ran and met its refusal: its requests, in their order.
+        let asked: &[&str] = match last {
+            "cancel" => &["kill", "status", "cancel", "status"],
+            _ => &["kill", "status", "status"],
+        };
+        let all: Vec<&str> = ops.iter().map(String::as_str).collect();
+        let at = all.iter().position(|o| *o == "kill").unwrap_or(0);
+        let count = |op: &str| all.iter().filter(|o| **o == op).count();
+        if !all[at..].starts_with(asked) || (count("kill"), count("cancel")) != (1, asked.len() - 3)
+        {
+            fault("the stop must be a kill, a read, and a cancel only of a job that waits");
+        }
+        if out.status.code() != Some(0) || !err.contains(&format!("fairq: stopping the job {id}")) {
+            fault("the command must say the stop, wait on, and end with the code of the job");
+        }
+        let line = state.map(|s| {
+            format!(
+                "fairq: the coordinator did not stop the job {id}, which is now `{s}`. It \
+                 answered: {}\nfairq: this command still waits for the job. Press Ctrl-C again \
+                 to ask again, or use `fairq kill {id}`, or `fairq cancel {id}` for a job that \
+                 waits. If the job operates and the answer stays the same, fairq cannot stop \
+                 this job: end its processes yourself. Do not start this command again: that \
+                 submits a second job.\n",
+                ARecordingCoordinator::REFUSAL
+            )
+        });
+        match line {
+            Some(line) if !err.contains(&line) => fault("stderr must name the refused stop"),
+            None if err.contains(ARecordingCoordinator::REFUSAL) => {
+                fault("stderr must say nothing of the refused stop of a job that ended")
+            }
+            _ => {}
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
