@@ -15,6 +15,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-07: a job that answers fairq kill with an exit code that is not 0 is killed and starts no new attempt (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the unit rows read the result of the mark (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts ends the pause, and the job stops before the next attempt (issue #329).
+// Modified by the local-resource-coordinator fork, 2026-12-18: a debug build can hold a first attempt before its process, for the rows of issue #360.
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -813,6 +814,12 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
         });
     }
 
+    // A test holds a first attempt here: the job left the queue and has no pid yet (#360).
+    #[cfg(debug_assertions)]
+    if status.attempts == 0 {
+        hold_before_the_first_process();
+    }
+
     // Read the out-of-memory counts BEFORE this attempt starts its program.
     //
     // A kill in the window between the start of the program and this read would
@@ -1172,6 +1179,26 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     crate::hook::fire(crate::hook::Origin::Supervisor, &dir, &status);
 
     Ok(code.unwrap_or(0))
+}
+
+/// Holds a first attempt until this file is there, for at most 60 s. **This variable exists for
+/// the tests of fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_FIRST_PROCESS: &str = "FAIRQ_TEST_HOLD_BEFORE_FIRST_PROCESS";
+
+/// A test of fairq holds a job here, between the queue and its first process (#360).
+#[cfg(debug_assertions)]
+fn hold_before_the_first_process() {
+    let Ok(gate) = std::env::var(HOLD_BEFORE_FIRST_PROCESS) else {
+        return;
+    };
+    log(&format!(
+        "fairq holds the job until {gate} is there because {HOLD_BEFORE_FIRST_PROCESS} is set"
+    ));
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < end && !std::path::Path::new(&gate).exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Sets the pause between two attempts, in milliseconds. **This variable exists for the tests of
