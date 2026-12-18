@@ -6,6 +6,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill of a job between two attempts writes its mark and waits for the stop (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-09: the cancel step takes the reason of the record and is shared with fairq cancel, with the refusal for a record that fairq could not write (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-10: fairq cancel takes every job of one request out of the queue under one lock, in cancel_many (issue #339).
+// Modified by the local-resource-coordinator fork, 2026-12-18: fairq run reads STARTING_WAIT (issue #360).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -788,7 +789,7 @@ const CRASH_AFTER_PLAN: &str = "FAIRQ_TEST_CRASH_AFTER_ABORT_PLAN";
 /// abort must signal it, and the signal needs the pid that the supervisor
 /// writes a moment after the fork. A job that has no pid after this time is
 /// reported. A kill of a job between two attempts waits this long for its stop.
-const STARTING_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const STARTING_WAIT: Duration = Duration::from_secs(5);
 
 /// Tests if a job left the queue and has no process yet.
 fn starts_now(coord: &Arc<Coordinator>, id: uuid::Uuid) -> bool {
