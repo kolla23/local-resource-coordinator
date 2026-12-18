@@ -36,6 +36,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-13: the comment in run() names the signals that the ownership of a job does not cover (issue #341).
 // Modified by the local-resource-coordinator fork, 2026-12-14: fairq run catches signals before its Submit, and the Submit carries the ownership of the job; a debug build can pause it after the Submit, for the tests (issue #347).
 // Modified by the local-resource-coordinator fork, 2026-12-17: Ctrl-C on fairq run says a stop that the coordinator refused for the state of a job that has not ended (issue #335).
+// Modified by the local-resource-coordinator fork, 2026-12-18: Ctrl-C on fairq run asks again while its job has no process yet, and says so once (issue #360).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -6537,37 +6538,65 @@ fn coordinator_owns_jobs(client: &mut Client) -> Result<(bool, bool)> {
 /// refuses to kill it. This function cancels such a job, because Ctrl-C must
 /// stop the WORK: a job that stays in the queue starts later, and no command
 /// then reads its output.
-fn stop_own_job(client: &mut Client, id: uuid::Uuid) -> bool {
-    let answer = client.call(&Request::Kill {
-        id,
-        signal: libc::SIGTERM,
-        grace_secs: 10,
-    });
+fn stop_own_job(client: &mut Client, id: uuid::Uuid, seen_running: bool) -> bool {
+    // A job with no process yet is asked again for this long, as a kill of a group asks (#360).
+    let until = Instant::now() + crate::lifecycle::STARTING_WAIT;
+    // The pid can come between a refusal and the read of the state: one more kill tells.
+    let mut pid_may_be_new = !seen_running;
+    let mut said_the_asking = false;
+    let answer = loop {
+        let answer = client.call(&Request::Kill {
+            id,
+            signal: libc::SIGTERM,
+            grace_secs: 10,
+        });
 
-    let answer = match answer {
-        // Only a job that waits in the queue wants a cancel: it has no process. Read the state,
-        // and cancel that job only; every other refusal is said, unless the job ended (#335).
-        Ok(Response::Error {
-            kind: ErrorKind::WrongState,
-            message,
-        }) => match client.call(&Request::Status { id }) {
-            Ok(Response::Status { status }) if status.state == JobState::Queued => {
-                client.call(&Request::Cancel { id })
-            }
-            Ok(Response::Status { status }) => {
-                say_a_refused_stop(id, status.state, &message);
+        break match answer {
+            // Only a job that waits in the queue wants a cancel, and one that starts is asked
+            // again; every other refusal about the state is said, unless the job ended (#335).
+            Ok(Response::Error {
+                kind: ErrorKind::WrongState,
+                message,
+            }) => match client.call(&Request::Status { id }) {
+                Ok(Response::Status { status }) if status.state == JobState::Queued => {
+                    client.call(&Request::Cancel { id })
+                }
+                Ok(Response::Status { status })
+                    if status.state == JobState::Starting && Instant::now() < until =>
+                {
+                    // Said once: the stop line is otherwise followed by up to 5 s with no word.
+                    if !said_the_asking {
+                        said_the_asking = true;
+                        eprintln!(
+                            "fairq: the job {id} starts and has no process yet. This command \
+                             asks the coordinator again for up to {} seconds.",
+                            crate::lifecycle::STARTING_WAIT.as_secs()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Ok(Response::Status { status })
+                    if status.state == JobState::Running && pid_may_be_new =>
+                {
+                    pid_may_be_new = false;
+                    continue;
+                }
+                Ok(Response::Status { status }) => {
+                    say_a_refused_stop(id, status.state, &message);
+                    return false;
+                }
+                // response-fallback: the next turn of the loop reads the state and reports it
+                _ => return false,
+            },
+            // Every other refusal says why the job got no stop (#328): the reader pressed Ctrl-C.
+            Ok(Response::Error { message, .. }) => {
+                eprintln!("fairq: {message}");
                 return false;
             }
-            // response-fallback: the next turn of the loop reads the state and reports it
-            _ => return false,
-        },
-        // Every other refusal says why the job got no stop (#328): the reader pressed Ctrl-C.
-        Ok(Response::Error { message, .. }) => {
-            eprintln!("fairq: {message}");
-            return false;
-        }
-        // response-fallback: the match below reads every other answer
-        other => other,
+            // response-fallback: the match below reads every other answer
+            other => other,
+        };
     };
 
     match answer {
@@ -6635,6 +6664,8 @@ fn stream_until_done(
     // already why the job stopped, but a user whose job ANOTHER command stopped
     // knows nothing, and that user needs the sentence most.
     let mut stopped_here = false;
+    // The loop read the job as `running`: a kill that is refused after that met a job with a pid.
+    let mut seen_running = false;
 
     loop {
         if RUN_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -6660,7 +6691,7 @@ fn stream_until_done(
             // Set the flag from the ANSWER, and not from the attempt. A stop
             // that failed leaves the job for a different command to stop, and
             // this command must then not tell the user that it stopped the job.
-            stopped_here = stop_own_job(client, id) || stopped_here;
+            stopped_here = stop_own_job(client, id, seen_running) || stopped_here;
         }
 
         // Open each log file when the supervisor makes it.
@@ -6719,6 +6750,7 @@ fn stream_until_done(
                 status_without_the_coordinator(client, id, dir, owns_job, &mut announced_loss)?
             }
         };
+        seen_running |= status.state == JobState::Running;
 
         // Say why nothing happens yet. A user of `fairq run` sees no output while
         // the job waits, and silence with no reason is the fault that fairq
