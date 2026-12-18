@@ -33688,7 +33688,7 @@ fn one_ctrl_c_on_fairq_run_stops_a_job_that_starts() {
         return;
     }
     let (h, child, id, said, gate) =
-        a_fairq_run_whose_job_is_held_while_it_starts("runstarts", &["sleep", "3"]);
+        a_fairq_run_whose_job_is_held_while_it_starts("runstarts", &["sleep", "60"]);
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     // The line follows a kill that the coordinator refused; with no fix, the refusal does.
     let asks = the_line_of_the_asking(&id);
