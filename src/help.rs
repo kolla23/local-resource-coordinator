@@ -10,6 +10,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-03: the pages say what a submit with no answer leaves, for one job and for a fan-out (issues #302 and #303).
 // Modified by the local-resource-coordinator fork, 2026-12-07: the state killed names the job that answers a kill with an exit code, and that no new attempt starts (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the state killed and FAIRQ_EXIT_CODE name the code of a job that a kill stopped between two attempts (issue #329).
+// Modified by the local-resource-coordinator fork, 2026-12-19: the exit-codes topic names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -2449,6 +2450,11 @@ sentence, and not 130 in silence. A SECOND Ctrl-C stops the command immediately,
 in the usual way. A SIGKILL cannot be caught, so a wait that the out-of-memory
 killer takes still gives 137 — which, by this table, says exactly what happened:
 your command died, and your job did not.
+
+`fairq wait`, `fairq status --wait` and `fairq status --follow` catch both signals
+from their start. Before the wait begins, their sentence names each job by the word
+you typed, in the safe form that `fairq list` shows. `fairq submit --wait` catches
+them from its Submit, and its sentence gives the id once the coordinator answered.
 
 `fairq run` and `fairq submit --wait`
 ---------------------------------

@@ -37,6 +37,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-14: fairq run catches signals before its Submit, and the Submit carries the ownership of the job; a debug build can pause it after the Submit, for the tests (issue #347).
 // Modified by the local-resource-coordinator fork, 2026-12-17: Ctrl-C on fairq run says a stop that the coordinator refused for the state of a job that has not ended (issue #335).
 // Modified by the local-resource-coordinator fork, 2026-12-18: Ctrl-C on fairq run asks again while its job has no process yet, and says so once (issue #360).
+// Modified by the local-resource-coordinator fork, 2026-12-19: fairq wait, status --wait and status --follow catch a signal from their start, and submit --wait from its Submit (issue #355).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -254,6 +255,11 @@ pub fn submit(args: cli::SubmitArgs) -> Result<i32> {
     let keyed = spec.dedupe_key.is_some();
     let asked = spec.id;
 
+    // The trap of the wait, before the job can exist: no signal then meets a job of this
+    // command with the default action, as for `fairq run` (#347, #355).
+    if args.wait {
+        catch_signals_while_waiting();
+    }
     let answer = client.call(&Request::Submit {
         spec: Box::new(spec),
         submitter: crate::sys::submitter_chain(),
@@ -486,7 +492,6 @@ fn wait_after_submit(raw_id: &str, timeout: Option<&str>, json: bool, quiet: boo
         None => None,
     };
 
-    catch_signals_while_waiting();
     // `--quiet` silences the REPORT and the narration of the queue. It does not
     // silence a fault of the wait: those lines name the fault and give the id
     // that attaches to the job again, and a caller that loses them holds
@@ -1039,6 +1044,10 @@ pub fn status(args: cli::StatusArgs) -> Result<i32> {
         if let Some(d) = parse_duration(t).map_err(|e| anyhow::anyhow!("--timeout: {e}"))? {
             crate::client::take_the_limit_of_the_reader(d);
         }
+    }
+    if args.wait || args.follow {
+        let form = if args.follow { "--follow" } else { "--wait" };
+        catch_signals_before_the_wait(std::slice::from_ref(&args.id), form);
     }
     let mut client = Client::connect()?;
     // Use one exit code for every "no such job" result. Without this test, a
@@ -1717,6 +1726,7 @@ fn print_status(s: &JobStatus, show_env: bool) -> Result<()> {
 /// This command replaces a monitor script. It does not poll. The coordinator
 /// does not answer until the job stops.
 pub fn wait(args: cli::WaitArgs) -> Result<i32> {
+    catch_signals_before_the_wait(&args.ids, "--wait");
     let deadline = match &args.timeout {
         Some(t) => parse_duration(t)
             .map_err(|e| anyhow::anyhow!("--timeout: {e}"))?
@@ -2050,6 +2060,62 @@ fn catch_signals_while_waiting() {
     }
 }
 
+/// The lines that a signal writes before the wait of this command begins, and their length.
+static WORDS_BEFORE_THE_WAIT: std::sync::atomic::AtomicPtr<u8> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static LENGTH_BEFORE_THE_WAIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn on_a_signal_before_the_wait(_signal: libc::c_int) {
+    // Only two atomic loads and the calls `write` and `_exit`, which a handler may make: no
+    // allocation, no lock. The lines were made before the trap; a short write is not repeated.
+    use std::sync::atomic::Ordering;
+    let words = WORDS_BEFORE_THE_WAIT.load(Ordering::SeqCst) as *const libc::c_void;
+    let length = LENGTH_BEFORE_THE_WAIT.load(Ordering::SeqCst);
+    unsafe {
+        libc::write(libc::STDERR_FILENO, words, length);
+        libc::_exit(EXIT_WAIT_BROKEN)
+    }
+}
+
+/// The lines of a command that a signal stopped before its wait began. `form` is the option of
+/// `fairq status` that waits as the command of the reader does.
+fn the_lines_of_a_wait_that_did_not_begin(handles: &[String], form: &str) -> String {
+    // A handle is a word that the reader typed: fairq shows its safe form, as for a name (#305).
+    let safe: Vec<String> = handles.iter().map(|h| safe_name(h)).collect();
+    let again = match safe.as_slice() {
+        [one] => format!("fairq: attach to it again:  fairq status {one} {form}"),
+        many => format!(
+            "fairq: attach to them again:  fairq wait {}",
+            many.join(" ")
+        ),
+    };
+    format!(
+        "fairq: your wait stopped before it began. fairq stopped no job.\n\
+         {again}\n"
+    )
+}
+
+/// Ends a command that waits at SIGINT or SIGTERM, with 122 and the command that attaches again,
+/// until the trap of its wait takes over: no step before the wait reads that trap's note (#355).
+fn catch_signals_before_the_wait(handles: &[String], form: &str) {
+    use std::sync::atomic::Ordering;
+    let lines = the_lines_of_a_wait_that_did_not_begin(handles, form).into_bytes();
+    let lines: &'static mut [u8] = Box::leak(lines.into_boxed_slice());
+    LENGTH_BEFORE_THE_WAIT.store(lines.len(), Ordering::SeqCst);
+    WORDS_BEFORE_THE_WAIT.store(lines.as_mut_ptr(), Ordering::SeqCst);
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_a_signal_before_the_wait as *const () as libc::sighandler_t;
+        // A second signal meets the system at once, also while the first one writes to a pipe
+        // that nobody reads: SA_RESETHAND for the disposition, SA_NODEFER for the mask.
+        action.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
 fn wait_was_interrupted() -> bool {
     WAIT_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -2296,6 +2362,10 @@ fn wait_one_until(
     reporter: &mut ReasonReporter,
 ) -> Result<WaitOutcome> {
     loop {
+        // A signal that the trap noted before this wait began ends it before a question (#355).
+        if wait_was_interrupted() {
+            return Ok(WaitOutcome::Interrupted);
+        }
         // THE LIMIT CAN PASS BEFORE THIS WAIT BEGINS. It spans the command, so
         // the wait for an earlier job, or a slow connect, can use all of it.
         // fairq then reaches no coordinator, because every operation refuses to

@@ -13,6 +13,7 @@ description: The one page that an agent needs, and the property that makes fairq
 <!-- Modified by the local-resource-coordinator fork, 2026-12-03: a submit with no answer names its job and removes the id file of an earlier run (issue #303). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-07: the row for 125 names the job that answers a kill with an exit code (issue #321). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-14: a SIGKILL or a hangup of fairq run cancels a job that still waits (issue #347). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-19: the page names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -189,6 +190,11 @@ with a sentence in place of 130 in silence. A **second** Ctrl-C stops the
 command at once. A SIGKILL cannot be caught, so a wait that the out-of-memory
 killer takes gives 137 — which, by this table, says exactly what happened: your
 command died, and your job did not.
+
+`fairq wait`, `fairq status --wait` and `fairq status --follow` catch both signals
+from their start. Before the wait begins, their sentence names each job by the word
+you typed, in the safe form that `fairq list` shows. `fairq submit --wait` catches
+them from its Submit, and its sentence gives the id once the coordinator answered.
 
 ## Your session can stop, and the work continues
 

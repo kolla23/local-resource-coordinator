@@ -15,6 +15,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-07: a job that answers fairq kill with an exit code reports killed and starts no new attempt (issue #321). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill refuses when it cannot write its mark (issue #328). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts stops the job before the next attempt (issue #329). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-19: the page names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -139,6 +140,11 @@ with a sentence, and not 130 in silence. A **second** Ctrl-C stops the command
 immediately, in the usual way. A SIGKILL cannot be caught, so a wait that the
 out-of-memory killer takes still gives 137, and by this table that says exactly
 what happened: your command died, and your job did not.
+
+`fairq wait`, `fairq status --wait` and `fairq status --follow` catch both signals
+from their start. Before the wait begins, their sentence names each job by the word
+you typed, in the safe form that `fairq list` shows. `fairq submit --wait` catches
+them from its Submit, and its sentence gives the id once the coordinator answered.
 
 #### Read 125 with care
 
