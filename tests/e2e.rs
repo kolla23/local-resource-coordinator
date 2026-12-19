@@ -76,6 +76,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-14: rows for a signal that meets fairq run before it says the id of its job, and for the ownership that a Submit carries (issue #347).
 // Modified by the local-resource-coordinator fork, 2026-12-17: rows for a Ctrl-C on fairq run whose stop the coordinator refuses for the state of the job; the coordinator of the test can give its job a life (issue #335).
 // Modified by the local-resource-coordinator fork, 2026-12-18: rows for a Ctrl-C on fairq run while its job starts; the coordinator of the test answers the stops of a job in turn (issue #360).
+// Modified by the local-resource-coordinator fork, 2026-12-19: rows for a signal that meets a command before its wait begins (issue #355).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -27767,6 +27768,9 @@ enum Fault {
     /// One entry for each request that meets the fault, in turn, on any connection: its fault, or
     /// `None` for an answer. The last entry stays for each later request.
     InTurn(&'static [Option<Fault>]),
+    /// The answer that the request gets with no fault, once the file `gate` is in the root of the
+    /// coordinator. `ops` names the request before that, so the row knows that it arrived (#355).
+    AnswerAtTheGate,
     /// The answer that the request gets with no fault, but with no end of line, and then the end
     /// of the connection: the command reads it only once no later request of it can go out.
     LastWords,
@@ -27996,8 +28000,17 @@ impl ARecordingCoordinator {
                         let last = armed
                             && refused.contains(&op.as_str())
                             && matches!(fault, Fault::LastWords);
-                        let armed = armed && !last;
+                        let mut armed = armed && !last;
                         seen.lock().unwrap().push(line.clone());
+                        if armed
+                            && refused.contains(&op.as_str())
+                            && matches!(fault, Fault::AnswerAtTheGate)
+                        {
+                            while !gate.exists() {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            armed = false;
+                        }
                         let lives = takes.state(&seen.lock().unwrap(), gate.exists());
                         let can = |c: &str| capabilities.contains(&c);
                         let info = |pid: i32, version: &str| {
@@ -28049,6 +28062,7 @@ impl ARecordingCoordinator {
                                         "message": Self::REFUSAL,
                                     })
                                 }
+                                Fault::AnswerAtTheGate => unreachable!("held above"),
                                 Fault::Other => serde_json::json!({ "result": "ok" }),
                                 Fault::Garbled => {
                                     serde_json::json!({ "result": "of-a-later-version" })
@@ -28213,11 +28227,16 @@ impl ARecordingCoordinator {
         Self { root, requests }
     }
 
-    fn fairq(&self, args: &[&str]) -> Output {
+    /// A command beside this coordinator, for a row that starts it and signals it.
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fairq"));
         cmd.args(args);
         isolate(&mut cmd, &self.root, &self.root.join("peers"));
-        cmd.output().expect("fairq did not start")
+        cmd
+    }
+
+    fn fairq(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("fairq did not start")
     }
 
     /// Runs a command, with this ceiling in seconds on each wait for the coordinator, if given.
@@ -28238,6 +28257,20 @@ impl ARecordingCoordinator {
         all.filter(|r: &serde_json::Value| r["op"] == "submit")
             .map(|r| r["spec"].clone())
             .collect()
+    }
+
+    /// Waits until a request with this op arrived: the command that sent it is past each step
+    /// before it, whatever the speed of the machine (#355).
+    fn until_asked(&self, op: &str) {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while !self.ops().iter().any(|asked| asked == op) {
+            assert!(
+                Instant::now() < limit,
+                "no `{op}` in 30 s: {:?}",
+                self.ops()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The names of the requests that arrived, in their order.
@@ -33774,4 +33807,313 @@ fn fairq_run_names_a_job_that_still_starts_after_its_asking() {
         "{err}"
     );
     assert_eq!(h.state_of(&id), "killed");
+}
+
+/// The first line of a command that a signal stopped before its wait began (#355).
+const A_WAIT_THAT_DID_NOT_BEGIN: &str =
+    "fairq: your wait stopped before it began. fairq stopped no job.\n";
+
+/// Starts a fairq command that says after 1 s that the coordinator gave it no answer, and returns
+/// once it says so: the command then sits in a step before its wait for the job (#355).
+fn a_command_that_still_waits_for_the_coordinator(mut cmd: Command) -> (std::process::Child, Said) {
+    cmd.env("FAIRQ_SAY_WAITING_AFTER_SECS", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("fairq did not start");
+    let pipe = child
+        .stderr
+        .take()
+        .expect("the stderr of the command is a pipe");
+    let said = Said::of(pipe);
+    let limit = Instant::now() + Duration::from_secs(30);
+    while !said.has("still waiting for the coordinator") {
+        assert!(
+            Instant::now() < limit,
+            "the command did not say in 30 s that it still waits for the coordinator"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (child, said)
+}
+
+/// Sends `signal` to a command that sits before its wait. Gives how the command ended, what it
+/// said, and how long the end took.
+fn the_end_after_a_signal(
+    child: std::process::Child,
+    said: Said,
+    signal: i32,
+) -> (std::process::ExitStatus, String, Duration) {
+    let sent = Instant::now();
+    unsafe { libc::kill(child.id() as i32, signal) };
+    let out = wait_run(child, "a signal before the wait of the command");
+    (out.status, said.whole(), sent.elapsed())
+}
+
+/// A signal that meets a wait before the coordinator answered its first question gives 122 and
+/// the command that attaches again, at once: the coordinator stays silent to the end (#355).
+#[test]
+fn a_signal_before_the_first_answer_gives_the_code_of_a_broken_wait() {
+    let h = Harness::with_default_config("earlysig");
+    let id = h.submit(&["submit", "--", TESTJOB, "sleep", "60"]);
+    h.until("the job starts", Duration::from_secs(45), || {
+        h.has_started(&id)
+    });
+    let coordinator = h.coordinator_pid();
+
+    let mut seen = Vec::new();
+    for (args, form) in [
+        (vec!["wait", &id], "--wait"),
+        (vec!["status", &id, "--wait"], "--wait"),
+        (vec!["status", &id, "--follow"], "--follow"),
+    ] {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            unsafe { libc::kill(coordinator, libc::SIGSTOP) };
+            let (child, said) = a_command_that_still_waits_for_the_coordinator(h.command(&args));
+            let (status, said, took) = the_end_after_a_signal(child, said, signal);
+            unsafe { libc::kill(coordinator, libc::SIGCONT) };
+            seen.push((args.join(" "), form, signal, status, said, took));
+        }
+    }
+    assert_eq!(h.state_of(&id), "running", "the signal stops no job");
+    h.stop(&id);
+    for (command, form, signal, status, said, took) in &seen {
+        let lines = format!(
+            "{A_WAIT_THAT_DID_NOT_BEGIN}fairq: attach to it again:  fairq status {id} {form}\n"
+        );
+        assert!(
+            status.code() == Some(122) && said.ends_with(&lines) && *took < Duration::from_secs(10),
+            "`fairq {command}` after signal {signal}: {status:?} after {took:?}: {said}\n\
+             all: {seen:#?}"
+        );
+    }
+}
+
+/// The same at a step that is no question, the lock that guards the start of a coordinator: no
+/// coordinator operates, and the lines hold the name of the command line (#355).
+#[test]
+fn a_signal_at_the_lock_of_a_start_gives_the_code_of_a_broken_wait() {
+    use std::os::unix::io::AsRawFd;
+
+    let h = Harness::with_default_config("earlylock");
+    let run = h.root.join("state/fairq/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(run.join("spawn.lock"))
+        .unwrap();
+    let rc = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "the test cannot hold the spawn lock");
+
+    for (form, signal) in [("--wait", libc::SIGINT), ("--follow", libc::SIGTERM)] {
+        let cmd = h.command(&["status", "nightly", form]);
+        let (child, said) = a_command_that_still_waits_for_the_coordinator(cmd);
+        let (status, said, took) = the_end_after_a_signal(child, said, signal);
+        let lines = format!(
+            "{A_WAIT_THAT_DID_NOT_BEGIN}fairq: attach to it again:  fairq status nightly {form}\n"
+        );
+        assert!(
+            status.code() == Some(122)
+                && said.contains("the lock that guards a start")
+                && said.ends_with(&lines)
+                && took < Duration::from_secs(10),
+            "`fairq status nightly {form}` after signal {signal}: {status:?} after {took:?}: \
+             {said}"
+        );
+    }
+    let log = std::fs::read_to_string(run.join("daemon.log")).unwrap_or_default();
+    assert!(log.is_empty(), "no coordinator may have started: {log}");
+}
+
+/// Before the wait begins the lines name each job by the safe form of the word that the reader
+/// typed, for each form of the commands; also once the coordinator said what it names (#355).
+#[test]
+fn a_signal_before_the_wait_names_each_job_by_the_safe_form_of_its_handle() {
+    const CAPS: &[&str] = &["resolve", "query", "pause"];
+    let silent_on = |name: &str, ops: &'static [&'static str]| {
+        ARecordingCoordinator::refusing_after(name, CAPS, ops, None, Fault::Silent)
+    };
+    // The first question of each command has no answer.
+    let first = silent_on("earlytyped", &["capabilities"]);
+    // The coordinator says what the name names, and the notice of a pause has no answer.
+    let later = silent_on("earlylater", &["pause_state"]);
+    let group = ARecordingCoordinator::GROUP;
+    let it = |handle: &str, form: &str| {
+        format!("fairq: attach to it again:  fairq status {handle} {form}\n")
+    };
+    let them = |handles: &str| format!("fairq: attach to them again:  fairq wait {handles}\n");
+    let cases: Vec<(&ARecordingCoordinator, Vec<&str>, String)> = vec![
+        (&first, vec!["wait", "build", "test"], them("build test")),
+        (
+            &first,
+            vec!["wait", "--next", "build", "test"],
+            them("build test"),
+        ),
+        (
+            &first,
+            vec!["wait", "--json", "build"],
+            it("build", "--wait"),
+        ),
+        (
+            &first,
+            vec!["wait", "--quiet", "--timeout", "5m", "11111111"],
+            it("11111111", "--wait"),
+        ),
+        (
+            &first,
+            vec!["wait", "bu\x1b[2Jild"],
+            it("bu_2Jild", "--wait"),
+        ),
+        (
+            &first,
+            vec!["status", "nightly", "--wait", "--quiet"],
+            it("nightly", "--wait"),
+        ),
+        (
+            &first,
+            vec!["status", group, "--wait", "--json"],
+            it(group, "--wait"),
+        ),
+        (
+            &first,
+            vec!["status", "build", "--follow", "--timeout", "5m"],
+            it("build", "--follow"),
+        ),
+        (&later, vec!["wait", "build"], it("build", "--wait")),
+    ];
+    for (coordinator, args, again) in &cases {
+        let cmd = coordinator.command(args);
+        let (child, said) = a_command_that_still_waits_for_the_coordinator(cmd);
+        if std::ptr::eq(*coordinator, &later) {
+            later.until_asked("pause_state");
+        }
+        let (status, said, took) = the_end_after_a_signal(child, said, libc::SIGTERM);
+        assert!(
+            status.code() == Some(122)
+                && !said.contains('\x1b')
+                && said.ends_with(&format!("{A_WAIT_THAT_DID_NOT_BEGIN}{again}"))
+                && took < Duration::from_secs(10),
+            "`fairq {args:?}`: {status:?} after {took:?}: {said:?}"
+        );
+    }
+    let asked = later.ops();
+    assert!(
+        asked.iter().any(|op| op == "resolve") && !asked.iter().any(|op| op == "wait"),
+        "the last case must sit after the answer about the name and before the wait: {asked:?}"
+    );
+}
+
+/// `fairq submit --wait` notes a signal from its Submit on: when the answer comes, it says the
+/// id and ends with 122 and the command that attaches to that job again (#355).
+#[test]
+fn a_signal_during_the_submit_of_submit_wait_gives_the_id_and_the_code_of_a_broken_wait() {
+    const CAPS: &[&str] = &["own-job", "own-at-submit"];
+    let takes = Takes::Job(&[("", "queued")], "queued");
+    let coordinator = ARecordingCoordinator::build(
+        "earlysubmit",
+        CAPS,
+        &["submit"],
+        None,
+        Fault::AnswerAtTheGate,
+        false,
+        takes,
+    );
+    let cmd = coordinator.command(&["submit", "--wait", "--", "true"]);
+    let (child, said) = a_command_that_still_waits_for_the_coordinator(cmd);
+    coordinator.until_asked("submit");
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    // The Submit gets its answer only now, after the signal.
+    std::fs::write(coordinator.root.join("gate"), "").unwrap();
+    let out = wait_run(child, "a signal during the Submit of submit --wait");
+    let said = said.whole();
+    let id = coordinator.submitted()[0]["id"]
+        .as_str()
+        .expect("the Submit holds an id")
+        .to_string();
+    assert!(
+        out.status.code() == Some(122)
+            && said.contains(&format!("fairq: job {id}\n"))
+            && said.ends_with(&format!(
+                "fairq: your wait stopped. The job continues.\n\
+                 fairq: attach to it again:  fairq status {id} --wait\n"
+            )),
+        "{:?}: {said}",
+        out.status
+    );
+    let asked = coordinator.ops();
+    assert!(
+        !asked.iter().any(|op| op == "cancel" || op == "kill"),
+        "the signal stops no job: {asked:?}"
+    );
+}
+
+/// A second signal ends a command whose first signal cannot write its lines, because they are
+/// longer than its stderr holds and nobody reads them to the end: no trap without an exit (#355).
+#[test]
+fn a_second_signal_ends_a_command_whose_first_signal_cannot_write() {
+    use std::io::Read as _;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+
+    const CAPS: &[&str] = &["resolve"];
+    let coordinator = ARecordingCoordinator::refusing_after(
+        "earlystuck",
+        CAPS,
+        &["capabilities"],
+        None,
+        Fault::Silent,
+    );
+    // The stderr holds a few kB, and the second line of the handler is 64 kB long.
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let small: libc::c_int = 4096;
+    let rc = unsafe {
+        libc::setsockopt(
+            theirs.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            std::ptr::from_ref(&small).cast(),
+            std::mem::size_of_val(&small) as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "the test cannot make the stderr small");
+    ours.set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let handle = "b".repeat(128);
+    let mut args = vec!["wait"];
+    args.extend(vec![handle.as_str(); 500]);
+    let mut cmd = coordinator.command(&args);
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+            theirs,
+        )));
+    let mut child = cmd.spawn().expect("fairq did not start");
+    drop(cmd);
+    coordinator.until_asked("capabilities");
+
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    // Only the handler writes this line, so the first signal is in it and cannot merge with the
+    // second. The rest does not fit, so the handler stays in its `write`: read no more.
+    let mut said = String::new();
+    let mut buf = [0u8; 4096];
+    while !said.contains(A_WAIT_THAT_DID_NOT_BEGIN) {
+        let n = ours.read(&mut buf).expect("the stderr of the command");
+        assert!(
+            n > 0,
+            "the first signal ended the command without the line of its handler: {said:?}"
+        );
+        said.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the lines do not fit in the stderr, so the command still writes them"
+    );
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = wait_run(child, "a second signal on a command that cannot write");
+    assert_eq!(
+        out.status.signal(),
+        Some(libc::SIGINT),
+        "the second signal must meet the system: {:?}",
+        out.status
+    );
 }

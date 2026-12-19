@@ -47,6 +47,8 @@ An older coordinator ignores a field that it does not know (src/proto.rs:25-32),
 
 The cost, a known limit that the PR names: such a signal does not end the command until the answer to the Submit arrives. Beside a coordinator that does not answer, that is the ceiling of the client, 300 s unless `FAIRQ_COORDINATOR_CEILING_SECS` sets another (src/client.rs:64). Before, the signal ended the command at once and left the job.
 
+Since #355 `fairq submit --wait` follows the same rule at the same cost: it starts to catch both signals directly before its Submit, and a signal noted there ends its wait with 122 once the command said the id. It owns no job, so it stops none.
+
 ### D7 A new connection
 
 A connection carries the ownership, so a new connection holds none. After its coordinator stopped, `fairq run` attaches to the new one and asks it with `OwnJob`, as today (src/commands.rs:6744-6774): the job exists, so no Submit can carry the ownership. `OwnJob` stays in the protocol for this and for D5, and a coordinator that names `own-at-submit` also names `own-job`.
