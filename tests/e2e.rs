@@ -77,6 +77,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-17: rows for a Ctrl-C on fairq run whose stop the coordinator refuses for the state of the job; the coordinator of the test can give its job a life (issue #335).
 // Modified by the local-resource-coordinator fork, 2026-12-18: rows for a Ctrl-C on fairq run while its job starts; the coordinator of the test answers the stops of a job in turn (issue #360).
 // Modified by the local-resource-coordinator fork, 2026-12-19: rows for a signal that meets a command before its wait begins (issue #355).
+// Modified by the local-resource-coordinator fork, 2026-12-19: rows for what a wait says when no coordinator answers it (issue #274).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -27783,6 +27784,13 @@ const ANOTHER_ANSWER: &str = "fairq: the coordinator did not give the answer tha
 const A_REFUSAL: &str = "fairq: the coordinator of the test refuses this request";
 const NOT_SENT: &str = "fairq: sending the request to the coordinator:";
 
+/// What a wait says, one time for each loss, once a coordinator that answered its command gives
+/// no answer (#45), and what it says when none answered the command since such a line (#274).
+const THE_COORDINATOR_STOPPED: &str =
+    "fairq: the coordinator stopped. The job continues, and this wait continues with it.\n";
+const NO_COORDINATOR_ANSWERS: &str =
+    "fairq: no coordinator answers. This wait continues, and it looks for one.\n";
+
 /// What the coordinator of the test does with a `submit` that meets no fault.
 #[derive(Clone)]
 enum Takes {
@@ -29744,8 +29752,9 @@ fn a_wait_keeps_the_other_paths_of_a_read_of_the_ids() {
         ARecordingCoordinator::refusing_after("idsclose", CAPS, &["resolve"], None, Fault::Close);
     let out = c.fairq(&["wait", "build", "--timeout", "2s"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let stopped = stderr.contains("fairq: the coordinator stopped.");
-    check("close", out.status.code() == Some(124) && stopped, &c, &out);
+    // No read of this command got an answer, so the wait names no coordinator that stopped.
+    let looks = stderr.starts_with(NO_COORDINATOR_ANSWERS) && !stderr.contains("stopped");
+    check("close", out.status.code() == Some(124) && looks, &c, &out);
 
     // The loop of `--next` meets the closed connection at its own read, and reads the record.
     let (after, close) = (Some("resolve"), Fault::Close);
@@ -29793,7 +29802,9 @@ fn a_wait_keeps_the_other_paths_of_a_read_of_the_ids() {
         .iter()
         .skip_while(|op| *op != "wait")
         .any(|op| op == "resolve");
-    let silent = !stderr.contains(ARecordingCoordinator::REFUSAL) && !stderr.contains("stopped");
+    let silent = !stderr.contains(ARecordingCoordinator::REFUSAL)
+        && !stderr.contains("stopped")
+        && !stderr.contains("no coordinator answers");
     check(
         "poll",
         out.status.code() == Some(124) && asked && silent,
@@ -29997,8 +30008,7 @@ fn a_wait_ends_with_a_fault_for_a_name_that_stays_unread() {
                  what `build` names. Each job continues. A coordinator accepted a connection in \
                  that time and answered no read. Wait by the full id of the job, which its \
                  record on the disk answers, or wait again once a coordinator answers.\n";
-    let stopped =
-        "fairq: the coordinator stopped. The job continues, and this wait continues with it.\n";
+    let looks = NO_COORDINATOR_ANSWERS;
     let close = Fault::Close;
     let closing = ARecordingCoordinator::refusing_after("lostend", CAPS, &["resolve"], None, close);
     let none = Harness::with_default_config("lostendnone");
@@ -30091,11 +30101,11 @@ fn a_wait_ends_with_a_fault_for_a_name_that_stays_unread() {
     let fault = |out: &Output, says: &str| out.status.code() == Some(121) && said(out) == says;
     check("next/close", fault(&next_close, there), &next_close);
     check("next/none", fault(&next_none, words), &next_none);
-    let both = format!("{stopped}{words}");
+    let both = format!("{looks}{words}");
     check("wait/none", fault(&wait_none, &both), &wait_none);
     // One connection in the 10 s is enough, and one answer ends that time (#284).
     check("next/left", fault(&next_left, there), &next_left);
-    let both_there = format!("{stopped}{there}");
+    let both_there = format!("{looks}{there}");
     check("wait/left", fault(&wait_left, &both_there), &wait_left);
     check("next/back-left", fault(&back_left, words), &back_left);
     // Each time with no answer has its own 10 s: the limit of the reader ends this wait.
@@ -30121,8 +30131,7 @@ fn a_plain_wait_ends_with_a_fault_beside_a_coordinator_that_answers_no_read() {
     const EARLIER: &[&str] = &["locks", "retries"];
     const CAPS: &[&str] = &["resolve", "query"];
     const IDS: &[&str] = &["resolve"];
-    let stopped =
-        "fairq: the coordinator stopped. The job continues, and this wait continues with it.\n";
+    let looks = NO_COORDINATOR_ANSWERS;
     let words = |value: &str| {
         format!(
             "fairq: no coordinator answered in 10 seconds, and only a coordinator can say what \
@@ -30131,7 +30140,7 @@ fn a_plain_wait_ends_with_a_fault_beside_a_coordinator_that_answers_no_read() {
              disk answers, or wait again once a coordinator answers.\n"
         )
     };
-    let both = |value: &str| format!("{stopped}{}", words(value));
+    let both = |value: &str| format!("{looks}{}", words(value));
     // The row, what the coordinator can do, the request that gets no answer, the fault, the
     // command, and all that it says: the line of the loss one time, then the fault.
     type Row = (
@@ -30217,7 +30226,12 @@ fn a_plain_wait_goes_on_beside_a_coordinator_that_answers_no_read() {
     // Each row meets one loss, so the line of the loss comes one time.
     let mut check = |row: &str, right: bool, c: &ARecordingCoordinator, out: &Output| {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if !right || stderr.matches("fairq: the coordinator stopped.").count() != 1 {
+        // Only `status --wait` got an answer to a read of its own before the loss (#274).
+        let (said, unsaid) = match row {
+            "status-wait" => (THE_COORDINATOR_STOPPED, NO_COORDINATOR_ANSWERS),
+            _ => (NO_COORDINATOR_ANSWERS, THE_COORDINATOR_STOPPED),
+        };
+        if !right || stderr.matches(said).count() != 1 || stderr.contains(unsaid) {
             wrong.push(format!(
                 "{row}: code {:?}, ops {:?}, stdout: {:?}, stderr: {stderr:?}",
                 out.status.code(),
@@ -34115,5 +34129,203 @@ fn a_second_signal_ends_a_command_whose_first_signal_cannot_write() {
         Some(libc::SIGINT),
         "the second signal must meet the system: {:?}",
         out.status
+    );
+}
+
+/// Writes the record of a job in this state under `root`, in one step, as the supervisor does.
+fn a_record_on_the_disk(root: &Path, id: &str, state: &str) {
+    let dir = root.join("state/fairq/jobs").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let done = (state == "completed").then_some(3);
+    let record = serde_json::json!({
+        "id": id, "name": "held", "state": state, "submitted_at": 1,
+        "sequence": 1, "started_at": 2, "finished_at": done,
+        "pid": null, "exit_code": done.map(|_| 0), "signal": null,
+        "cpu": 1, "mem": 1048576, "tags": ["held"],
+        "claim_source": "explicit", "cpu_source": "explicit",
+        "mem_source": "explicit", "usage": {"max_rss": 0, "cpu_secs": 0.0},
+        "forced": false, "error": null, "blocked_reason": null,
+    });
+    std::fs::write(dir.join("status.json.new"), record.to_string()).unwrap();
+    std::fs::rename(dir.join("status.json.new"), dir.join("status.json")).unwrap();
+}
+
+/// Starts a command with its stderr read as it arrives. `until_it_said` then waits until the
+/// command said so many times that its wait continues, which both lines of a loss say.
+fn a_command_whose_stderr_is_read(mut cmd: Command) -> (std::process::Child, Said) {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("fairq did not start");
+    let pipe = child.stderr.take().expect("the stderr is a pipe");
+    (child, Said::of(pipe))
+}
+
+fn until_it_said(said: &Said, times: usize) {
+    let limit = Instant::now() + Duration::from_secs(30);
+    while said.text.lock().unwrap().matches("wait continues").count() < times {
+        let text = said.text.lock().unwrap().clone();
+        assert!(Instant::now() < limit, "no {times} lines of a loss: {text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A wait that never reached a coordinator does not say that the coordinator stopped: nothing
+/// showed that one was there, or that a name is a job (#274).
+#[test]
+fn a_wait_that_met_no_coordinator_says_no_coordinator_stopped() {
+    let h = Harness::with_default_config("metnone");
+    // The record of a job that runs, beside no coordinator.
+    let id = "55555555-0000-4000-8000-000000000005";
+    a_record_on_the_disk(&h.root, id, "running");
+
+    let mut wrong = Vec::new();
+    for (row, value) in [("name", "build"), ("full-id", id), ("short-id", "55555555")] {
+        let out = h.fairq_within(&["wait", value, "--timeout", "2s"], Duration::from_secs(30));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // The line of the limit shows that the wait began and went on without a coordinator.
+        let waited = out.status.code() == Some(124) && stderr.contains("attach to it again");
+        let looks = stderr.starts_with(NO_COORDINATOR_ANSWERS)
+            && stderr.matches(NO_COORDINATOR_ANSWERS).count() == 1;
+        if !waited || !looks || stderr.contains("the coordinator stopped") {
+            wrong.push(format!(
+                "{row}: code {:?}, stderr: {stderr:?}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// "The coordinator stopped" comes only once a coordinator answered the command and then gives no
+/// answer: the read of the ids or the Submit before the wait, or a read in the wait (#274).
+#[test]
+fn a_wait_says_that_the_coordinator_stopped_only_after_an_answer() {
+    const CAPS: &[&str] = &["resolve", "query"];
+    const BOTH: &[&str] = &["resolve", "wait"];
+    const CLOSE: Option<Fault> = Some(Fault::Close);
+    // A `wait` that meets this entry is held, with no answer.
+    const HELD: Option<Fault> = Some(Fault::BesideAHeldWait);
+    let build = ARecordingCoordinator::BUILD;
+    let (stopped, looks) = (THE_COORDINATOR_STOPPED, NO_COORDINATOR_ANSWERS);
+    let mut wrong = Vec::new();
+    // The lines of a loss, in their order: each of the two says that the wait continues.
+    let mut check = |row: &str, off: i32, says: String, stderr: &str| {
+        let lines = stderr.split_inclusive('\n');
+        let lost: String = lines.filter(|l| l.contains("wait continues")).collect();
+        if off != 0 || lost != says {
+            wrong.push(format!("{row}: wrong by {off}, stderr: {stderr:?}"));
+        }
+    };
+    let text = |out: &Output| String::from_utf8_lossy(&out.stderr).to_string();
+    let off = |out: &Output, code: i32| {
+        i32::from(out.status.code() != Some(code)) + 2 * i32::from(!out.stdout.is_empty())
+    };
+
+    // The read of the ids of the command gets its answer, and each later read is closed.
+    let (after, close) = (Some("resolve"), Fault::Close);
+    let c = ARecordingCoordinator::refusing_after("saidafter", CAPS, &["resolve"], after, close);
+    a_record_on_the_disk(&c.root, build, "running");
+    let out = c.fairq(&["wait", "build", "--timeout", "2s"]);
+    check("wait/answered", off(&out, 124), stopped.into(), &text(&out));
+
+    // One entry for each `resolve` or `wait`, in turn: two closed reads, then two times an
+    // answer to the search and a closed read or a closed `wait`, then a `wait` that is held.
+    let turns = Fault::InTurn(&[
+        CLOSE, CLOSE, None, CLOSE, None, None, CLOSE, None, None, HELD,
+    ]);
+    let c = ARecordingCoordinator::refusing_after("saidturns", CAPS, BOTH, None, turns);
+    let out = c.fairq(&["wait", "build", "--timeout", "5s"]);
+    let says = format!("{looks}{stopped}{stopped}");
+    check("wait/back-and-gone", off(&out, 124), says, &text(&out));
+
+    // The read of the command is closed, the read of the wait gets its answer, and its `wait` is
+    // closed: the first answer of this command came in the wait.
+    let turns = Fault::InTurn(&[CLOSE, None, CLOSE, None, None, HELD]);
+    let c = ARecordingCoordinator::refusing_after("saidown", CAPS, BOTH, None, turns);
+    let out = c.fairq(&["wait", "build", "--timeout", "3s"]);
+    check("wait/own-read", off(&out, 124), stopped.into(), &text(&out));
+
+    // The Submit gets its answer once the row wrote the record of its job, and the socket goes
+    // before that answer: the wait of `submit --wait` meets nobody at its first connect.
+    let root = std::env::temp_dir().join(format!("qxsaidsubmit{}", std::process::id()));
+    let run = root.join("state/fairq/run");
+    let gate = Fault::AnswerAtTheGate;
+    let c = ARecordingCoordinator::taking_work("saidsubmit", CAPS, &["submit"], gate, Some(&run));
+    let cmd = c.command(&["submit", "--wait", "--", "true"]);
+    let (child, said) = a_command_whose_stderr_is_read(cmd);
+    c.until_asked("submit");
+    let id = c.submitted()[0]["id"].as_str().unwrap().to_string();
+    a_record_on_the_disk(&c.root, &id, "running");
+    std::fs::write(c.root.join("gate"), "").unwrap();
+    until_it_said(&said, 1);
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = wait_run(child, "submit --wait whose coordinator went");
+    let said = said.whole();
+    let ends = format!("{stopped}fairq: your wait stopped. The job continues.\n");
+    let off = off(&out, 122) + 4 * i32::from(!said.contains(&ends));
+    check("submit-wait", off, stopped.into(), &said);
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// One loss is said one time by a command that waits for two jobs, named one by one or by their
+/// pipeline: the second job's wait names no second coordinator that stopped (#274).
+#[test]
+fn a_wait_for_two_jobs_says_one_loss_once() {
+    const CAPS: &[&str] = &["resolve", "query"];
+    let (build, test) = (ARecordingCoordinator::BUILD, ARecordingCoordinator::TEST);
+    let pipeline = ARecordingCoordinator::PIPELINE;
+    let (after, close) = (Some("resolve"), Fault::Close);
+    let says = format!(
+        "{THE_COORDINATOR_STOPPED}{NO_COORDINATOR_ANSWERS}\
+         fairq: your wait stopped. The job continues.\n\
+         fairq: attach to it again:  fairq status {test} --wait\n"
+    );
+    let mut wrong = Vec::new();
+    for (row, name, args) in [
+        ("two/wait", "saidtwo", ["wait", "build", "test"]),
+        ("two/pipeline", "saidstages", ["status", pipeline, "--wait"]),
+    ] {
+        let c = ARecordingCoordinator::refusing_after(name, CAPS, &["resolve"], after, close);
+        a_record_on_the_disk(&c.root, build, "running");
+        a_record_on_the_disk(&c.root, test, "running");
+
+        let (child, said) = a_command_whose_stderr_is_read(c.command(&args));
+        until_it_said(&said, 1);
+        // The first job ends, so the command goes on to the second one.
+        a_record_on_the_disk(&c.root, build, "completed");
+        until_it_said(&said, 2);
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+        let out = wait_run(child, row);
+        let (code, said) = (out.status.code(), said.whole());
+        if code != Some(122) || said != says || !out.stdout.is_empty() {
+            wrong.push(format!("{row}: code {code:?}, stderr: {said:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A wait that a real coordinator held says one time that the coordinator stopped, when a signal
+/// ends that coordinator (#45, #274).
+#[test]
+fn a_wait_says_once_that_its_coordinator_stopped() {
+    let h = Harness::with_default_config("waitlost");
+    let holder = h.submit(&["submit", "--", TESTJOB, "sleep", "30"]);
+    let id = h.submit(&["submit", "--after", &holder, "--", TESTJOB, "sleep", "30"]);
+
+    // The wait says why its job waits once the coordinator holds its request.
+    let (mut child, said) = a_fairq_wait_that_says(&h, &["wait", &id]);
+    let pid = h.coordinator_pid();
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    until_it_said(&said, 1);
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let code = child.wait().expect("the wait did not stop").code();
+
+    let said = said.whole();
+    assert!(
+        code == Some(122)
+            && said.matches(THE_COORDINATOR_STOPPED).count() == 1
+            && !said.contains("no coordinator answers"),
+        "{code:?}: {said}"
     );
 }

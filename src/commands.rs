@@ -38,6 +38,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-17: Ctrl-C on fairq run says a stop that the coordinator refused for the state of a job that has not ended (issue #335).
 // Modified by the local-resource-coordinator fork, 2026-12-18: Ctrl-C on fairq run asks again while its job has no process yet, and says so once (issue #360).
 // Modified by the local-resource-coordinator fork, 2026-12-19: fairq wait, status --wait and status --follow catch a signal from their start, and submit --wait from its Submit (issue #355).
+// Modified by the local-resource-coordinator fork, 2026-12-19: a wait says that the coordinator stopped only once a coordinator answered its command (issue #274).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -498,8 +499,10 @@ fn wait_after_submit(raw_id: &str, timeout: Option<&str>, json: bool, quiet: boo
     // nothing. See `fairq help exit-codes`.
     let mut reporter = ReasonReporter::new(json || quiet);
     let ids = [raw_id.to_string()];
+    // The Submit of this command got its answer, so a coordinator was there (#274).
+    let mut answered = true;
 
-    match wait_one(raw_id, deadline, &mut reporter)? {
+    match wait_one(raw_id, deadline, &mut reporter, &mut answered)? {
         WaitOutcome::Finished(status) => {
             let code = exit_code_for(&status);
             if !quiet {
@@ -1139,13 +1142,15 @@ pub fn status(args: cli::StatusArgs) -> Result<i32> {
         // The deadline is one moment, and not a limit for each job, so a
         // pipeline of ten stages does not get ten times the time of the user.
         let mut waited = 0usize;
+        // The read of the ids above got its answer, so a coordinator was there (#274).
+        let mut answered = true;
         for id in &ids {
             // ONE REPORTER FOR EACH JOB. A reporter stops when its job starts,
             // so a reporter that many jobs share goes silent for all of them
             // at the first job that is not queued. In a pipeline the LAST
             // stage is the one that waits, and it is the one that must speak.
             let mut reporter = ReasonReporter::new(args.json || args.quiet);
-            match wait_one(&id.to_string(), deadline, &mut reporter)? {
+            match wait_one(&id.to_string(), deadline, &mut reporter, &mut answered)? {
                 WaitOutcome::Finished(s) => {
                     waited += 1;
                     // Report the FIRST fault. A later stage that fairq skipped
@@ -1749,8 +1754,8 @@ pub fn wait(args: cli::WaitArgs) -> Result<i32> {
     // for "no such job"; an answer of the coordinator that is not the ids gives
     // the code of a fault. An earlier version kept the value and let the wait
     // fail later, with "there is no job with the id x" for a job AND a pipeline.
-    let ids = match expand_ids(&args.ids) {
-        Ok(ids) => ids,
+    let (ids, mut answered) = match expand_ids(&args.ids) {
+        Ok(read) => read,
         Err(e) => {
             // A fault, and not a report. `--quiet` keeps it: the reader has no
             // result and no id, so silence would leave it with a number only.
@@ -1797,7 +1802,7 @@ pub fn wait(args: cli::WaitArgs) -> Result<i32> {
     for raw_id in &ids {
         // One reporter for each job. See `status`.
         let mut reporter = ReasonReporter::new(args.json || args.quiet);
-        let status = match wait_one(raw_id, deadline, &mut reporter)? {
+        let status = match wait_one(raw_id, deadline, &mut reporter, &mut answered)? {
             WaitOutcome::Finished(s) => s,
             WaitOutcome::TimedOut => {
                 // Name EVERY job of this command, and not only the jobs that
@@ -2334,6 +2339,7 @@ fn wait_one(
     raw_id: &str,
     deadline: Option<Instant>,
     reporter: &mut ReasonReporter,
+    answered: &mut bool,
 ) -> Result<WaitOutcome> {
     // A job that stopped has a result, and no limit takes a result away: the
     // record on the disk holds it, and to read it costs no wait. Only a job
@@ -2342,7 +2348,7 @@ fn wait_one(
     // The test is HERE, for every path below, because the limit can pass at
     // any moment: before the wait begins, or between the request and the read
     // of an answer that the coordinator already gave.
-    match wait_one_until(raw_id, deadline, reporter)? {
+    match wait_one_until(raw_id, deadline, reporter, answered)? {
         WaitOutcome::TimedOut => {
             if let Some(status) = read_status_on_disk(raw_id)? {
                 if status.state.is_terminal() {
@@ -2360,6 +2366,7 @@ fn wait_one_until(
     raw_id: &str,
     deadline: Option<Instant>,
     reporter: &mut ReasonReporter,
+    answered: &mut bool,
 ) -> Result<WaitOutcome> {
     loop {
         // A signal that the trap noted before this wait began ends it before a question (#355).
@@ -2376,10 +2383,10 @@ fn wait_one_until(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(WaitOutcome::TimedOut);
         }
-        match wait_through_coordinator(raw_id, deadline, reporter)? {
+        match wait_through_coordinator(raw_id, deadline, reporter, answered)? {
             Some(outcome) => return Ok(outcome),
-            // The coordinator stopped. Its answer never arrives, so find the
-            // answer somewhere else.
+            // No coordinator gave the answer, so find the answer somewhere
+            // else.
             None => {
                 // The job can have stopped already. The record holds the
                 // result, and the supervisor wrote it.
@@ -2402,10 +2409,15 @@ fn wait_one_until(
                 }
 
                 if !reporter.quiet {
-                    eprintln!(
-                        "fairq: the coordinator stopped. The job continues, and this wait \
-                         continues with it."
-                    );
+                    // A coordinator stopped only if one answered this command since the last
+                    // such line; else nothing showed a coordinator, or that the value is a job.
+                    let words = if std::mem::take(answered) {
+                        "the coordinator stopped. The job continues, and this wait continues \
+                         with it."
+                    } else {
+                        "no coordinator answers. This wait continues, and it looks for one."
+                    };
+                    eprintln!("fairq: {words}");
                 }
                 match reconnect(raw_id, deadline) {
                     // A new coordinator answers. Ask it the same question.
@@ -2414,6 +2426,7 @@ fn wait_one_until(
                     // fails the wait would otherwise make this loop
                     // spin, and the message above would repeat with it.
                     Reconnect::Ready => {
+                        *answered = true;
                         std::thread::sleep(WAIT_SLICE);
                         continue;
                     }
@@ -2527,12 +2540,13 @@ fn resolve_id_for_wait(client: &mut Client, raw_id: &str) -> Result<Option<uuid:
 
 /// Waits for one job through the coordinator.
 ///
-/// Gives `None` when the coordinator stopped. The caller then finds the answer
+/// Gives `None` when no coordinator gave the answer. The caller then finds the answer
 /// in the record of the job, or through a new coordinator.
 fn wait_through_coordinator(
     raw_id: &str,
     deadline: Option<Instant>,
     reporter: &mut ReasonReporter,
+    answered: &mut bool,
 ) -> Result<Option<WaitOutcome>> {
     // THE LIMIT OF THE READER CAN PASS IN ANY STEP BELOW, before the loop that
     // tests it. Each step then gives an error, and an error here reads as "the
@@ -2575,6 +2589,8 @@ fn wait_through_coordinator(
         // response-fallback: no answer from the coordinator: the record answers
         Err(_) => return Ok(None),
     };
+    // A coordinator read the ids, so a silence after this is one that stopped (#274).
+    *answered = true;
 
     // The coordinator answers when the job stops, so this request waits. A
     // coordinator that stops before it reads the request gives an error here,
@@ -4294,9 +4310,10 @@ fn resolve_targets_in(jobs: &[JobStatus], raw: &str) -> Result<Targets> {
 /// the value instead, and `fairq wait` then reported "there is no job with the id
 /// x" for a value that named a job AND a pipeline. The user read that the value
 /// named nothing, and it named two things.
-fn expand_ids(raws: &[String]) -> Result<Vec<String>> {
+fn expand_ids(raws: &[String]) -> Result<(Vec<String>, bool)> {
+    // The second value says that a coordinator read the values (#274).
     let Some(mut client) = Client::connect_existing() else {
-        return Ok(raws.to_vec());
+        return Ok((raws.to_vec(), false));
     };
     // ONE request for every value, whatever the number of values.
     let answers = match resolve_many(&mut client, raws) {
@@ -4304,7 +4321,7 @@ fn expand_ids(raws: &[String]) -> Result<Vec<String>> {
         // An answer that is not the ids goes to the reader (#214).
         Err(e) if crate::client::is_an_answer(&e) => return Err(e),
         // response-fallback: no answer from the coordinator: the raw ids go on to the record
-        Err(_) => return Ok(raws.to_vec()),
+        Err(_) => return Ok((raws.to_vec(), false)),
     };
 
     let mut out: Vec<String> = Vec::new();
@@ -4316,7 +4333,7 @@ fn expand_ids(raws: &[String]) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(out)
+    Ok((out, true))
 }
 
 /// Asks the coordinator what each text of the user names.
