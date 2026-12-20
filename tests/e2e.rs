@@ -34411,6 +34411,25 @@ fn an_empty_value_names_no_job_with_no_coordinator() {
     }
 }
 
+/// The look at the other records does not wait at one that is a FIFO: its open would wait for a
+/// writer, and `fairq logs` and `fairq wait` would hang for a job with a good record (#271).
+#[test]
+fn a_record_that_is_a_fifo_does_not_hold_the_lookup_of_another_job() {
+    let h = Harness::with_default_config("fiforecord");
+    let id = h.submit(&["submit", "--", "true"]);
+    h.ok(&["wait", &id]);
+    h.stop_coordinator();
+    let dir = h.job_dir("22222222-2222-4222-8222-222222222222");
+    std::fs::create_dir(&dir).unwrap();
+    let made = Command::new("mkfifo").arg(dir.join("status.json")).status();
+    assert!(made.is_ok_and(|s| s.success()), "the test needs a FIFO");
+
+    for args in [&["logs", &id[..8]][..], &["wait", "--next", &id[..8]]] {
+        let out = h.fairq_within(args, Duration::from_secs(20));
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+}
+
 /// With no coordinator, the start of one job's id that another record carries as a name, or as
 /// its pipeline, gives no job: no command gives the output or the result of that job (#271).
 #[test]
