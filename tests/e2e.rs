@@ -34404,7 +34404,10 @@ fn an_empty_value_names_no_job_with_no_coordinator() {
         let args: Vec<&str> = command.split(' ').chain([""]).collect();
         let out = h.fairq_within(&args, Duration::from_secs(30));
         let said = String::from_utf8_lossy(&out.stderr).contains("give the id or the name");
-        assert!(said && out.status.code() == Some(code), "{command}: {out:?}");
+        assert!(
+            said && out.status.code() == Some(code),
+            "{command}: {out:?}"
+        );
     }
 }
 
