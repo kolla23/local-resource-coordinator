@@ -1,9 +1,8 @@
 //! `testjob`: a portable job for the end-to-end tests.
 //!
-//! The tests used to run Unix programs as their jobs (`true`, `false`,
-//! `sleep`, `echo`, `sh -c "..."`). None of them exists on Windows. This
-//! program does the same work with the standard library only (`leave-group`, the one Unix-only
-//! step, uses `libc`), so a test that uses it runs on every platform the coordinator supports.
+//! The tests used to run Unix programs as their jobs (`true`, `false`, `sleep`, `echo`,
+//! `sh -c "..."`). None of them exists on Windows. This program does the same work with the
+//! standard library only (two steps use `libc`), so its other steps run on every platform.
 //!
 //! The arguments are a list of steps, run in order:
 //!
@@ -18,6 +17,7 @@
 //!                         last `count` gave less than N; skip them otherwise
 //!     end                 the end of an `if-count-below`
 //!     leave-group         move into the process group of the parent (Unix only)
+//!     end-main-thread SECS  end the main thread, and the program SECS seconds later (Linux only)
 //!
 //! After the last step the program exits 0. `sh -c "echo bad >&2; exit 9"` is
 //! `testjob print bad --stderr exit 9`. A job that fails on its first attempt
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: testjob [exit N | sleep SECS | print TEXT [--stderr] \
                  | hold-mem MIB SECS | spin SECS | count FILE \
-                 | if-count-below N ... end | leave-group]..."
+                 | if-count-below N ... end | leave-group | end-main-thread SECS]..."
             );
             ExitCode::from(2)
         }
@@ -132,6 +132,7 @@ fn run(args: &[String]) -> Result<u8, String> {
             }
             "end" => {}
             "leave-group" => leave_group()?,
+            "end-main-thread" => end_main_thread(seconds(take(&mut rest, "end-main-thread")?)?)?,
             other => return Err(format!("unknown step {other:?}")),
         }
     }
@@ -154,6 +155,22 @@ fn leave_group() -> Result<(), String> {
 #[cfg(not(unix))]
 fn leave_group() -> Result<(), String> {
     Err("leave-group needs Unix".to_string())
+}
+
+/// Ends the main thread; a second thread keeps the process for `time`, then ends it.
+#[cfg(target_os = "linux")]
+fn end_main_thread(time: Duration) -> Result<(), String> {
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        std::process::exit(0);
+    });
+    unsafe { libc::syscall(libc::SYS_exit, 0) };
+    Err("end-main-thread did not end the main thread".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn end_main_thread(_: Duration) -> Result<(), String> {
+    Err("end-main-thread needs Linux".to_string())
 }
 
 /// Takes the value of a step.
