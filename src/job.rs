@@ -4,6 +4,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-03: read_all_from_disk skips a record whose id is not its folder's name (issue #135).
 // Modified by the local-resource-coordinator fork, 2026-11-03: the record names the pid namespace of its pid, pid_ns and pid_ns_init_start (issue #115).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-20: a job record that is a FIFO is refused without a wait for a writer (issue #271).
 //! This module holds the job state that fairq writes to the disk.
 //!
 //! The file `status.json` is the primary record of a job result. The supervisor
@@ -855,9 +856,14 @@ impl std::error::Error for NotOwned {}
 
 /// Checks the owner on the opened handle, so the answer is about the bytes read.
 fn read_own_record(path: &Path, euid: u32) -> Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // `O_NONBLOCK`: the open of a FIFO waits for a writer, and one bad record would stop the
+    // reader of every record. For a regular file it changes nothing.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("reading {}", path.display()))?;
     let meta = file
         .metadata()
         .with_context(|| format!("reading {}", path.display()))?;

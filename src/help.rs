@@ -11,6 +11,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-07: the state killed names the job that answers a kill with an exit code, and that no new attempt starts (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the state killed and FAIRQ_EXIT_CODE name the code of a job that a kill stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-19: the exit-codes topic names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355).
+// Modified by the local-resource-coordinator fork, 2026-12-20: the row for 124 names the wait for the start of a pipeline's id, which can end with 121 (issue #271).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -177,9 +178,10 @@ Exit codes
                 command also gives this code when the COORDINATOR did not
                 answer inside its limit, `fairq list` and `fairq top --once`
                 included. A wait for a NAME, or for a short id that no record
-                on the disk carries, can end with 121 instead: it looks 10
-                seconds for a coordinator that reads the value, because only a
-                coordinator can say what it names. Each job continues.
+                on the disk carries, or that starts the id of a pipeline, can
+                end with 121 instead: it looks 10 seconds for a coordinator
+                that reads the value, because only a coordinator can say what
+                it names. Each job continues.
                 The page of `fairq top` that a person watches keeps drawing and
                 gives 0: a display that drew did its work, and `--once` is a
                 query that an agent reads.
@@ -2330,9 +2332,10 @@ obeys it.
                 command also gives this code when the COORDINATOR did not
                 answer inside its limit, `fairq list` and `fairq top --once`
                 included. A wait for a NAME, or for a short id that no record
-                on the disk carries, can end with 121 instead: it looks 10
-                seconds for a coordinator that reads the value, because only a
-                coordinator can say what it names. Each job continues.
+                on the disk carries, or that starts the id of a pipeline, can
+                end with 121 instead: it looks 10 seconds for a coordinator
+                that reads the value, because only a coordinator can say what
+                it names. Each job continues.
                 The page of `fairq top` that a person watches keeps drawing and
                 gives 0: a display that drew did its work, and `--once` is a
                 query that an agent reads.

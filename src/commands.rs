@@ -39,6 +39,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-18: Ctrl-C on fairq run asks again while its job has no process yet, and says so once (issue #360).
 // Modified by the local-resource-coordinator fork, 2026-12-19: fairq wait, status --wait and status --follow catch a signal from their start, and submit --wait from its Submit (issue #355).
 // Modified by the local-resource-coordinator fork, 2026-12-19: a wait says that the coordinator stopped only once a coordinator answered its command (issue #274).
+// Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of one job's id that another record carries, as a name or as its pipeline, is left to a coordinator, and an empty value is refused (issue #271).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -2306,8 +2307,8 @@ fn read_status_on_disk(raw_id: &str) -> Result<Option<JobStatus>> {
     Ok(crate::job::read_status(&dir).ok())
 }
 
-/// The fault of a wait for a value that no coordinator read in `RECONNECT_LIMIT` and that no
-/// record carries. "No such job" would be false: the disk cannot say what a name names (#264).
+/// The fault of a wait for a value that no coordinator read in `RECONNECT_LIMIT` and that the
+/// disk cannot judge. "No such job" would be false: the disk cannot say what a name names (#264).
 fn no_coordinator_read(raw: &str, there: bool) -> anyhow::Error {
     // Beside a coordinator that accepted a connection, `fairq list` starts none (#284).
     let remedy = if there {
@@ -4303,8 +4304,8 @@ fn resolve_targets_in(jobs: &[JobStatus], raw: &str) -> Result<Targets> {
 ///
 /// When no coordinator operates there is no job list, so every value goes
 /// through unchanged and the caller reads the state directory. That directory
-/// holds the jobs of a coordinator that retired, and it holds no group, so a
-/// pipeline needs a coordinator.
+/// holds the jobs of a coordinator that retired, and the caller finds no group
+/// in it, so a pipeline needs a coordinator.
 ///
 /// An error from the resolver comes back to the caller. An earlier version kept
 /// the value instead, and `fairq wait` then reported "there is no job with the id
@@ -4414,8 +4415,8 @@ enum JobOnDisk {
     Found(uuid::Uuid),
     /// A full id with no folder: there is no such job.
     NoSuchId,
-    /// No folder starts with a value that is no full id, such as a name: only a coordinator can
-    /// say what it names (#264).
+    /// A value that is no full id, and that no folder starts with (a name) or that another record
+    /// carries as well (#271): only a coordinator can say what it names (#264).
     CannotJudge,
 }
 
@@ -4424,6 +4425,10 @@ enum JobOnDisk {
 /// A job id must name a directory that exists. Without that test, a command
 /// with a correct but unknown id waits for a status file that never arrives.
 fn find_id_on_disk(raw: &str) -> Result<JobOnDisk> {
+    // Each id starts with an empty value, so it would name the one job on the disk (#271).
+    if raw.is_empty() {
+        bail!("give the id or the name of a job or a pipeline.");
+    }
     if let Ok(id) = raw.parse::<uuid::Uuid>() {
         // The folder's own type, not its target's: a link in jobs/ is no job.
         let dir = std::fs::symlink_metadata(paths::job_dir(&id)?);
@@ -4458,7 +4463,19 @@ fn find_id_on_disk(raw: &str) -> Result<JobOnDisk> {
             found = Some(id);
         }
     }
-    Ok(found.map_or(JobOnDisk::CannotJudge, JobOnDisk::Found))
+    // The start of one id can also be the name of another job or of a pipeline (#271).
+    Ok(match found {
+        Some(id) if !another_record_carries(id, raw) => JobOnDisk::Found(id),
+        _ => JobOnDisk::CannotJudge,
+    })
+}
+
+/// True when a record other than the one of `id` carries `raw`: as the name of its job, or as the
+/// name or the start of the id of its pipeline. A coordinator can refuse such a value (#271).
+fn another_record_carries(id: uuid::Uuid, raw: &str) -> bool {
+    crate::job::read_all_from_disk()
+        .iter()
+        .any(|j| j.id != id && (names_job(j, raw) || names_group(j, raw)))
 }
 
 /// Writes the event stream.

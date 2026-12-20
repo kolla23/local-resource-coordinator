@@ -79,6 +79,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-19: rows for a signal that meets a command before its wait begins (issue #355).
 // Modified by the local-resource-coordinator fork, 2026-12-19: rows for what a wait says when no coordinator answers it (issue #274).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the harness counts a process as stopped only once each of its threads ended (issue #370).
+// Modified by the local-resource-coordinator fork, 2026-12-20: rows for a name that starts the id of another job and for an empty value, with no coordinator, and the help row for 124 (issue #271).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -5600,7 +5601,7 @@ fn the_first_screen_points_to_the_topic_for_agents() {
 }
 
 /// The row for 124 in both tables names the wait that can end with 121: one for a name, or for a
-/// short id that no record on the disk carries (#264, #270, #287).
+/// short id that no record carries or that starts a pipeline's id (#264, #270, #271, #287).
 #[test]
 fn the_row_for_124_names_the_wait_that_gives_121() {
     let h = Harness::with_default_config("help124");
@@ -5609,9 +5610,10 @@ fn the_row_for_124_names_the_wait_that_gives_121() {
                 command also gives this code when the COORDINATOR did not
                 answer inside its limit, `fairq list` and `fairq top --once`
                 included. A wait for a NAME, or for a short id that no record
-                on the disk carries, can end with 121 instead: it looks 10
-                seconds for a coordinator that reads the value, because only a
-                coordinator can say what it names. Each job continues.
+                on the disk carries, or that starts the id of a pipeline, can
+                end with 121 instead: it looks 10 seconds for a coordinator
+                that reads the value, because only a coordinator can say what
+                it names. Each job continues.
                 The page of `fairq top` that a person watches keeps drawing and
                 gives 0: a display that drew did its work, and `--once` is a
                 query that an agent reads.
@@ -34388,4 +34390,135 @@ fn a_wait_says_once_that_its_coordinator_stopped() {
             && !said.contains("no coordinator answers"),
         "{code:?}: {said}"
     );
+}
+
+/// With no coordinator, an empty value is refused: each id starts with it, so it was read as the
+/// one job on the disk (#271).
+#[test]
+fn an_empty_value_names_no_job_with_no_coordinator() {
+    let h = Harness::with_default_config("emptyid");
+    let id = h.submit(&["submit", "--", "true"]);
+    h.ok(&["wait", &id]);
+    h.stop_coordinator();
+    for (command, code) in [("logs", 1), ("wait", 121), ("wait --next", 121)] {
+        let args: Vec<&str> = command.split(' ').chain([""]).collect();
+        let out = h.fairq_within(&args, Duration::from_secs(30));
+        let said = String::from_utf8_lossy(&out.stderr).contains("give the id or the name");
+        assert!(
+            said && out.status.code() == Some(code),
+            "{command}: {out:?}"
+        );
+    }
+}
+
+/// The look at the other records does not wait at one that is a FIFO: its open would wait for a
+/// writer, and `fairq logs` and `fairq wait` would hang for a job with a good record (#271).
+#[test]
+fn a_record_that_is_a_fifo_does_not_hold_the_lookup_of_another_job() {
+    let h = Harness::with_default_config("fiforecord");
+    let id = h.submit(&["submit", "--", "true"]);
+    h.ok(&["wait", &id]);
+    h.stop_coordinator();
+    let dir = h.job_dir("22222222-2222-4222-8222-222222222222");
+    std::fs::create_dir(&dir).unwrap();
+    let made = Command::new("mkfifo").arg(dir.join("status.json")).status();
+    assert!(made.is_ok_and(|s| s.success()), "the test needs a FIFO");
+
+    for args in [&["logs", &id[..8]][..], &["wait", "--next", &id[..8]]] {
+        let out = h.fairq_within(args, Duration::from_secs(20));
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+}
+
+/// With no coordinator, the start of one job's id that another record carries as a name, or as
+/// its pipeline, gives no job: no command gives the output or the result of that job (#271).
+#[test]
+fn a_name_that_starts_another_id_is_not_read_as_that_id_with_no_coordinator() {
+    let h = Harness::with_default_config("hexname");
+    let mut wrong = Vec::new();
+
+    // Each job prints a word of its own, so an output shows whose it is.
+    let print = |text: &str, code: &str| {
+        let id = h.submit(&["submit", "--", TESTJOB, "print", text, "exit", code]);
+        h.fairq(&["wait", &id, "--quiet"]);
+        id
+    };
+    let first = print("of-first", "7");
+    let second = print("of-second", "7");
+    let third = print("of-third", "7");
+    let own = print("of-own", "7");
+    let other = print("of-other", "5");
+
+    // A job and a pipeline, each named with the first characters of an id.
+    let (job_name, pipeline_name) = (&first[..6], &second[..6]);
+    let named = h.submit(&["submit", "--name", job_name, "--", TESTJOB, "exit", "3"]);
+    h.fairq(&["wait", &named, "--quiet"]);
+    let file = h.root.join("hex.toml");
+    let text = format!(
+        "name = \"{pipeline_name}\"\n[[jobs]]\nname = \"one\"\ncommand = [\"{TESTJOB}\", \"exit\", \"0\"]\n"
+    );
+    std::fs::write(&file, text).unwrap();
+    h.ok(&["pipeline", file.to_str().unwrap()]);
+    h.until("the stage stops", Duration::from_secs(45), || {
+        h.list_json().iter().all(|j| j["finished_at"].is_u64())
+    });
+    h.stop_coordinator();
+
+    // Two records get what no submission can choose: a pipeline whose id starts as the id of
+    // `third` does, and a job that carries the start of its own id as its name.
+    let set = |id: &str, field: &str, value: &str| {
+        let path = h.job_dir(id).join("status.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&text).unwrap();
+        record[field] = value.into();
+        std::fs::write(&path, record.to_string()).unwrap();
+    };
+    set(&named, "group", &format!("{}{}", &third[..8], &named[8..]));
+    set(&own, "name", &own[..6]);
+
+    let limit = Duration::from_secs(30);
+    let unread = "only a coordinator can say what";
+    let carried = [
+        ("job name", job_name),
+        ("pipeline name", pipeline_name),
+        ("pipeline id", &third[..6]),
+    ];
+    for (kind, value) in carried {
+        for (args, code, says) in [
+            (vec!["logs", value], 1, unread),
+            (vec!["wait", value, "--timeout", "1s"], 124, "time limit"),
+            (
+                vec!["wait", "--next", value, "--timeout", "1s"],
+                124,
+                "time limit",
+            ),
+        ] {
+            let out = h.fairq_within(&args, limit);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.code() != Some(code) || !stderr.contains(says) || !out.stdout.is_empty() {
+                wrong.push(format!("{kind}/{}: {out:?}", args.join(" ")));
+            }
+        }
+    }
+    // With no limit of its own, the wait ends as the wait for a name does: 121 after 10 seconds.
+    let out = h.fairq_within(&["wait", job_name], limit);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() != Some(121) || !stderr.contains(unread) || !out.stdout.is_empty() {
+        wrong.push(format!("job name/wait with no limit: {out:?}"));
+    }
+
+    // The start of an id that no other record carries still names its job, and so does one that
+    // the record of that same job holds as its name.
+    for (kind, value, word, code) in [
+        ("short id", &other[..8], "of-other", 5),
+        ("own name", &own[..6], "of-own", 7),
+    ] {
+        let logs = h.fairq_within(&["logs", value, "--stdout"], limit);
+        let wait = h.fairq_within(&["wait", value], limit);
+        if String::from_utf8_lossy(&logs.stdout).trim() != word || wait.status.code() != Some(code)
+        {
+            wrong.push(format!("{kind}: {logs:?}\n{wait:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

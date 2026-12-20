@@ -16,6 +16,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-08: fairq kill refuses when it cannot write its mark (issue #328). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts stops the job before the next attempt (issue #329). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-19: the page names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of an id that another record carries counts as a name, and fairq finds no group in the records (issue #271). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -1191,10 +1192,10 @@ takes the stages that wait out of the queue. A stage that already stopped is not
 a fault. `fairq kill $ID` for one job that waits still tells you to use `fairq
 cancel`, because you asked about that one job.
 
-A group needs a coordinator. The records on the disk hold the jobs, and they
-hold no group, so `fairq wait $GROUP` after the coordinator retires says that
-there is no job with that id. Keep the id of a stage as well when a script must
-work with no coordinator.
+A group needs a coordinator. With none, fairq finds a job in the records on the
+disk by its id, and it finds no group, so `fairq wait $GROUP` after the
+coordinator retires says that there is no job with that id. Keep the id of a
+stage as well when a script must work with no coordinator.
 
 A name needs a coordinator as well: the records on the disk go by the id. With
 no coordinator, or beside one that closes each read of the name,
@@ -1204,7 +1205,9 @@ no coordinator, or beside one that closes each read of the name,
 first read holds that read for the `--timeout`, or for 5 minutes, before the
 10 seconds start. With no coordinator, `fairq logs <name>` says so at once, with
 the code 1. None of them says that there is no job with that name. A script that
-must work with no coordinator keeps the id of the job.
+must work with no coordinator keeps the id of the job, in full: the start of an
+id counts as a name when another record carries the same characters, as the name
+of its job or as the name or the start of the id of its pipeline.
 
 ## Job files
 
