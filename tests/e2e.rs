@@ -78,6 +78,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-18: rows for a Ctrl-C on fairq run while its job starts; the coordinator of the test answers the stops of a job in turn (issue #360).
 // Modified by the local-resource-coordinator fork, 2026-12-19: rows for a signal that meets a command before its wait begins (issue #355).
 // Modified by the local-resource-coordinator fork, 2026-12-19: rows for what a wait says when no coordinator answers it (issue #274).
+// Modified by the local-resource-coordinator fork, 2026-12-20: the harness counts a process as stopped only once each of its threads ended (issue #370).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -918,16 +919,29 @@ impl Harness {
         Self::stat_after_name(pid)?.trim_start().chars().next()
     }
 
-    /// Says whether a process has stopped running (issue #30).
+    /// Says whether a process has stopped running (issues #30, #370).
     ///
     /// A process that SIGKILL stopped stays a zombie until its parent collects
-    /// it, and `kill(pid, 0)` still succeeds on a zombie. The parent of a
-    /// coordinator is the system's reaper, which can be slow on a busy build
-    /// machine. A zombie runs nothing and holds nothing, so it has stopped. A
+    /// it, and `kill(pid, 0)` still succeeds on a zombie. The state of a process
+    /// is the state of its main thread: the other threads can still end then,
+    /// and they hold its socket, so the kernel must count no other one (#370). A
     /// system with no `/proc` gives no state, and only `kill` decides there.
     fn stopped(pid: i32) -> bool {
         (unsafe { libc::kill(pid, 0) }) != 0
-            || matches!(Self::state_in_proc(pid), Some('Z') | Some('X'))
+            || Self::stat_shows_an_end(Self::stat_after_name(pid).as_deref())
+    }
+
+    /// Says whether the fields of `stat_after_name` show a process that ended: the state (field 3 of
+    /// the file) is Z or X and the count of threads (field 20) is at most 1. No field, no end.
+    fn stat_shows_an_end(after_name: Option<&str>) -> bool {
+        after_name.is_some_and(|stat| {
+            let mut fields = stat.split_whitespace();
+            matches!(fields.next(), Some("Z" | "X"))
+                && fields
+                    .nth(16)
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n <= 1)
+        })
     }
 
     /// Finds processes that still hold a file under this harness root.
@@ -2787,6 +2801,9 @@ fn a_coordinator_that_stops_while_the_wait_opens_gives_no_answer_about_the_job()
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
+        h.until("the coordinator is gone", Duration::from_secs(10), || {
+            Harness::stopped(pid)
+        });
 
         let out = child.wait_with_output().expect("the wait did not stop");
         let code = out.status.code();
@@ -4132,8 +4149,9 @@ fn a_job_survives_the_failure_of_the_coordinator() {
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(Harness::stopped(pid), "the coordinator did not stop");
+    Harness::poll_until("the coordinator stopped", Duration::from_secs(10), || {
+        Harness::stopped(pid)
+    });
 
     // `fairq wait` must read the status file when no coordinator operates.
     let out = h.fairq(&["wait", &id, "--timeout", "30s"]);
@@ -6089,10 +6107,7 @@ fn a_zombie_supervisor_does_not_keep_a_recovered_job() {
     h.until(
         "the holder adopts the supervisor",
         Duration::from_secs(30),
-        || {
-            Harness::state_in_proc(coordinator) == Some('Z')
-                && Harness::parent_in_proc(supervisor) == Some(held)
-        },
+        || Harness::stopped(coordinator) && Harness::parent_in_proc(supervisor) == Some(held),
     );
     unsafe { libc::kill(supervisor, libc::SIGKILL) };
     h.until(
@@ -6152,10 +6167,7 @@ fn a_zombie_supervisor_ends_the_watch_of_a_recovered_job() {
     h.until(
         "the holder adopts the supervisor",
         Duration::from_secs(30),
-        || {
-            Harness::state_in_proc(coordinator) == Some('Z')
-                && Harness::parent_in_proc(supervisor) == Some(held)
-        },
+        || Harness::stopped(coordinator) && Harness::parent_in_proc(supervisor) == Some(held),
     );
     // Recovery has run once the next coordinator answers; it must keep the job and watch.
     let s = h.status_json(&id);
@@ -6218,10 +6230,7 @@ fn recovery_counts_a_zombie_job_process_as_ended() {
     h.until(
         "the holder adopts the supervisor",
         Duration::from_secs(30),
-        || {
-            Harness::state_in_proc(coordinator) == Some('Z')
-                && Harness::parent_in_proc(supervisor) == Some(held)
-        },
+        || Harness::stopped(coordinator) && Harness::parent_in_proc(supervisor) == Some(held),
     );
     unsafe { libc::kill(supervisor, libc::SIGKILL) };
     h.until(
@@ -6394,7 +6403,7 @@ impl Harness {
             "the holder adopts the supervisor",
             Duration::from_secs(30),
             || {
-                Harness::state_in_proc(coordinator) == Some('Z')
+                Harness::stopped(coordinator)
                     && Harness::parent_in_proc(job.supervisor) == Some(job.held)
             },
         );
@@ -26170,9 +26179,11 @@ fn the_harness_names_a_process_that_it_could_not_stop() {
     // The true signal stops it, and nothing stays.
     let stayed = h.stop_holders(libc::SIGKILL, Duration::from_secs(5)).pids;
     assert!(stayed.is_empty(), "SIGKILL must stop it: {stayed:?}");
-    assert!(
-        Harness::stopped(pid),
-        "the coordinator {pid} stayed after SIGKILL"
+    // The look passes over a process whose main thread ended; its other threads end a moment later.
+    Harness::poll_until(
+        "the coordinator stopped after SIGKILL",
+        Duration::from_secs(5),
+        || Harness::stopped(pid),
     );
 }
 
@@ -26460,6 +26471,55 @@ fn a_zombie_counts_as_stopped_and_a_running_process_does_not() {
     );
     assert!(Harness::stopped(pid), "a zombie has stopped running");
     ended.wait().unwrap();
+}
+
+/// A process whose main thread ended still runs while another of its threads does (#370).
+///
+/// Linux only: the threads of a process come from `/proc`.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_process_with_a_live_thread_has_not_stopped() {
+    let mut child = Command::new(TESTJOB)
+        .args(["end-main-thread", "60"])
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let guard = Leftover(pid);
+    Harness::poll_until("the main thread ended", Duration::from_secs(10), || {
+        Harness::state_in_proc(pid) == Some('Z')
+    });
+    assert!(
+        !Harness::stopped(pid),
+        "a process with a live thread counted as stopped"
+    );
+
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    Harness::poll_until("every thread ended", Duration::from_secs(10), || {
+        Harness::stopped(pid)
+    });
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "the process is a zombie that nobody collected"
+    );
+    drop(guard);
+    child.wait().unwrap();
+}
+
+/// A read that failed and a `stat` text with no count of threads never show an end (#370).
+/// Unit only: the kernel always writes the count, and a read fails only for a moment.
+#[test]
+fn a_stat_text_with_no_count_of_threads_shows_no_end() {
+    let says = |state: &str, count: &str| {
+        let stat = format!(" {state} {}{count}", "9 ".repeat(16));
+        Harness::stat_shows_an_end(Some(&stat))
+    };
+    assert!(says("Z", "1 9"), "a zombie with its main thread alone");
+    assert!(says("X", "0 9"), "a process that the system collects now");
+    assert!(!says("S", "1 9"), "a process that runs");
+    assert!(!says("Z", "2 9"), "a second thread");
+    assert!(!says("Z", ""), "no count of threads");
+    assert!(!Harness::stat_shows_an_end(None), "a read that failed");
 }
 
 /// The harness reads `/proc` of a process whose command name is not UTF-8: its signal mask,
