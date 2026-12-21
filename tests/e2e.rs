@@ -80,6 +80,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-19: rows for what a wait says when no coordinator answers it (issue #274).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the harness counts a process as stopped only once each of its threads ended (issue #370).
 // Modified by the local-resource-coordinator fork, 2026-12-20: rows for a name that starts the id of another job and for an empty value, with no coordinator, and the help row for 124 (issue #271).
+// Modified by the local-resource-coordinator fork, 2026-12-20: the rows that slow recovery's check of what a job left hold it until they make a file, and only a 30 s limit bounds their first command (issue #357).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -7328,19 +7329,35 @@ fn recovery_answers_after_its_term_reached_the_job() {
     });
 }
 
-/// Sets the switch that pauses recovery's check of what a job left, or says the build has none.
+/// The limit of a first command while recovery's check is held, under the hold's own 60 s: three
+/// times the 10 s the client gives a coordinator to start, so only a lost answer ends it (#357).
 #[cfg(unix)]
-fn pause_the_leftover_check(h: &mut Harness) -> bool {
+const FIRST_ANSWER: Duration = Duration::from_secs(30);
+
+/// Holds recovery's check of what a job left until the row makes the file this gives, or says
+/// the build has no such switch.
+#[cfg(unix)]
+fn hold_the_leftover_check(h: &mut Harness) -> Option<PathBuf> {
     // The switch exists in a debug build only.
     if !cfg!(debug_assertions) {
-        eprintln!("skipped: a release build has no test switch to pause the leftover check");
-        return false;
+        eprintln!("skipped: a release build has no test switch to hold the leftover check");
+        return None;
     }
+    let gate = h.root.join("leftover-check");
     h.extra_env.push((
-        "FAIRQ_TEST_PAUSE_BEFORE_LEFTOVER_KILL_MS".into(),
-        "3000".into(),
+        "FAIRQ_TEST_HOLD_BEFORE_LEFTOVER_KILL".into(),
+        gate.display().to_string(),
     ));
-    true
+    Some(gate)
+}
+
+/// Waits until the coordinator's log says that it holds the check of what job `id` left.
+#[cfg(unix)]
+fn the_leftover_check_is_held(h: &Harness, id: &str) {
+    let line = format!("job {id}: fairq holds the check of what the job left");
+    Harness::poll_until("recovery holds its check", FIRST_ANSWER, || {
+        !h.log_lines(&line).is_empty()
+    });
 }
 
 /// A slow check of what a collected leader left does not hold back the coordinator's first
@@ -7364,13 +7381,14 @@ fn recoverys_member_scan_does_not_delay_the_first_answer() {
         mark.display()
     ));
     h.kill_all_but(&job, &[leftover.0]);
-    if !pause_the_leftover_check(&mut h) {
+    let Some(gate) = hold_the_leftover_check(&mut h) else {
         return;
-    }
+    };
 
     let start = Instant::now();
-    let listed = h.fairq(&["list"]);
+    let listed = h.fairq_within(&["list"], FIRST_ANSWER);
     let took = start.elapsed();
+    the_leftover_check_is_held(&h, &job.id);
     let on_disk = h.record(&job.id)["state"].clone();
     let leftover_ran = Harness::runs(leftover.0);
     eprintln!("restart-to-answer: {} ms", took.as_millis());
@@ -7390,11 +7408,8 @@ fn recoverys_member_scan_does_not_delay_the_first_answer() {
         row.is_some_and(|r| r.contains("running")),
         "(d) list shows the job running: {stdout}"
     );
-    // The check pauses 3000 ms: 1000 ms tells an answer after the check from one before it.
-    assert!(
-        took < Duration::from_millis(1000),
-        "(e) the first answer must not wait for the check: {took:?}"
-    );
+    // (e) The answer came while the check was held: only this line lets the check go.
+    std::fs::write(&gate, "").unwrap();
 
     h.until("the job is failed", Duration::from_secs(20), || {
         h.state_of(&job.id) == "failed"
@@ -7443,13 +7458,14 @@ fn recovery_takes_a_kill_before_it_kills_what_the_job_left() {
     let mut h = Harness::with_default_config("scankill");
     let (job, leftover) = h.unheld_leftover_job();
     h.kill_all_but(&job, &[leftover.0]);
-    if !pause_the_leftover_check(&mut h) {
+    let Some(gate) = hold_the_leftover_check(&mut h) else {
         return;
-    }
+    };
 
     let start = Instant::now();
-    let out = h.fairq(&["kill", &job.id]);
+    let out = h.fairq_within(&["kill", &job.id], FIRST_ANSWER);
     let took = start.elapsed();
+    the_leftover_check_is_held(&h, &job.id);
     let on_disk = h.record(&job.id)["state"].clone();
     let leftover_ran = Harness::runs(leftover.0);
     eprintln!("kill-before-check: {} ms", took.as_millis());
@@ -7465,10 +7481,8 @@ fn recovery_takes_a_kill_before_it_kills_what_the_job_left() {
         log.contains(&format!("job {id} received the signal 15")),
         "(c) the kill must signal the group: {log}"
     );
-    assert!(
-        took < Duration::from_millis(1000),
-        "(d) the check must not hold the kill: {took:?}"
-    );
+    // (d) The kill was answered while the check was held: only this line lets the check go.
+    std::fs::write(&gate, "").unwrap();
 
     h.until("the job is failed", Duration::from_secs(20), || {
         h.state_of(&job.id) == "failed"
@@ -7500,19 +7514,18 @@ fn a_kill_in_recoverys_window_leaves_an_unverified_group_alone() {
             .expect("the record has a start time");
         v["pid_start_token"] = serde_json::Value::from(token + 1_000_000_000_000);
     });
-    if !pause_the_leftover_check(&mut h) {
+    let Some(gate) = hold_the_leftover_check(&mut h) else {
         return;
-    }
+    };
 
     let start = Instant::now();
-    let out = h.fairq(&["kill", &job.id, "--signal", "KILL"]);
+    let out = h.fairq_within(&["kill", &job.id, "--signal", "KILL"], FIRST_ANSWER);
     let took = start.elapsed();
     eprintln!("unverified-kill: {} ms", took.as_millis());
     assert_unconfirmed_reply(&out, &job.id);
-    assert!(
-        took < Duration::from_millis(1000),
-        "(b) the check must not hold the kill: {took:?}"
-    );
+    // (b) The kill was answered while the check was held: only the last line lets the check go.
+    the_leftover_check_is_held(&h, &job.id);
+    std::fs::write(&gate, "").unwrap();
 
     h.until("the job is failed", Duration::from_secs(20), || {
         h.state_of(&job.id) == "failed"
@@ -7563,17 +7576,22 @@ fn a_rerun_before_recovery_kills_what_the_job_left_gets_the_lost_jobs_id() {
     };
     let leftover = h.leftover_in_group(&file, job.leader);
     h.kill_all_but(&job, &[leftover.0]);
-    if !pause_the_leftover_check(&mut h) {
+    let Some(gate) = hold_the_leftover_check(&mut h) else {
         return;
-    }
+    };
 
-    let rerun = h.submit(&["submit", "--dedupe-key", "rerun", "--", "true"]);
+    let args = ["submit", "--dedupe-key", "rerun", "--", "true"];
+    let out = h.fairq_within(&args, FIRST_ANSWER);
+    assert_eq!(out.status.code(), Some(0), "the re-run's submit succeeds");
+    let rerun = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    the_leftover_check_is_held(&h, &job.id);
     let leftover_ran = Harness::runs(leftover.0);
     assert_eq!(
         rerun, job.id,
         "(a) the re-run gets the id of the job that still operates"
     );
     assert!(leftover_ran, "(b) the re-run came before the KILL");
+    std::fs::write(&gate, "").unwrap();
     let waited = h.fairq(&["wait", &rerun]);
     assert_eq!(
         waited.status.code(),
@@ -7603,7 +7621,7 @@ fn a_lost_job_with_an_empty_group_is_failed_at_the_first_answer() {
         Duration::from_secs(30),
         || unsafe { libc::kill(job.leader, 0) } != 0,
     );
-    if !pause_the_leftover_check(&mut h) {
+    if hold_the_leftover_check(&mut h).is_none() {
         return;
     }
 
