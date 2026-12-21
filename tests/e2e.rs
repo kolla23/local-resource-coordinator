@@ -81,6 +81,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: the harness counts a process as stopped only once each of its threads ended (issue #370).
 // Modified by the local-resource-coordinator fork, 2026-12-20: rows for a name that starts the id of another job and for an empty value, with no coordinator, and the help row for 124 (issue #271).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the rows that slow recovery's check of what a job left hold it until they make a file, and only a 30 s limit bounds their first command (issue #357).
+// Modified by the local-resource-coordinator fork, 2026-12-20: the row that signals `fairq wait` checks the words of the wait's own trap (issue #380).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -1225,10 +1226,15 @@ fn a_signal_to_the_wait_gives_the_code_of_a_broken_wait() {
         "a wait that a signal stopped must not give 130"
     );
 
+    // The trap before the wait gives the same code and the same second line (#380): only the
+    // first line shows that the trap of the wait itself took the signal.
     let said = said.whole();
     assert!(
-        said.contains("fairq status") && said.contains("--wait"),
-        "the message must give the command that attaches again: {said}"
+        said.ends_with(&format!(
+            "fairq: your wait stopped. The job continues.\n\
+             fairq: attach to it again:  fairq status {id} --wait\n"
+        )),
+        "the wait must end by its own trap and give the command that attaches again: {said}"
     );
 
     // The job is the thing that matters. It must still operate.
