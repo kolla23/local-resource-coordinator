@@ -82,6 +82,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: rows for a name that starts the id of another job and for an empty value, with no coordinator, and the help row for 124 (issue #271).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the rows that slow recovery's check of what a job left hold it until they make a file, and only a 30 s limit bounds their first command (issue #357).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the row that signals `fairq wait` checks the words of the wait's own trap (issue #380).
+// Modified by the local-resource-coordinator fork, 2026-12-21: the row of a follow whose limit comes in the step that moved output lets its job stop first and holds that step with a pipe it does not read, and the row of a wait that reaches its limit lets its job start first (issue #248).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -1728,18 +1729,44 @@ fn quiet_keeps_the_faults_of_the_wait() {
 /// limit that comes in that same step reported 124 for a job that had a result.
 #[test]
 fn follow_gives_the_code_of_the_job_and_not_the_limit_of_the_reader() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    // The job stops first, and no pipe holds its output: the step that writes it lasts until
+    // this row reads on, after the limit (#248).
+    const OUTPUT: usize = 8_000_000;
+    const LIMIT: Duration = Duration::from_secs(5);
     let h = Harness::with_default_config("followrace");
-    for _ in 0..6 {
-        let id = h.submit(&["submit", "--", "sh", "-c", "echo out; exit 5"]);
-        // A limit that lands near the end of the job.
-        let out = h.fairq(&["status", &id, "--follow", "--timeout", "1s"]);
-        assert_eq!(
-            out.status.code(),
-            Some(5),
-            "a job that stopped must give its own code: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let job = format!("head -c {OUTPUT} /dev/zero; exit 5");
+    let id = h.submit(&["submit", "--", "sh", "-c", &job]);
+    let ended = h.fairq_within(&["wait", &id, "--quiet"], Duration::from_secs(60));
+    assert_eq!(ended.status.code(), Some(5), "the job must stop first");
+
+    let limit = format!("{}s", LIMIT.as_secs());
+    let mut follow = h
+        .command(&["status", &id, "--follow", "--timeout", &limit])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("`fairq status --follow` did not start");
+    let mut pipe = follow.stdout.take().unwrap();
+    // The first byte comes after the start of the limit, so the limit ends inside this sleep.
+    let mut got = pipe.read(&mut [0; 1]).unwrap();
+    std::thread::sleep(LIMIT);
+    let still_writes = follow.try_wait().unwrap().is_none();
+    got += pipe.read_to_end(&mut Vec::new()).unwrap();
+    let out = follow.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        still_writes,
+        "the step that writes the output must last past the limit: {said}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "a job that stopped must give its own code: {said}"
+    );
+    assert_eq!(got, OUTPUT, "the wait must give the whole output: {said}");
 }
 
 /// A limit with no wait says nothing that fairq can obey, so fairq refuses it.
@@ -2887,6 +2914,9 @@ fn wait_with_next_names_the_jobs_that_have_no_watcher() {
 fn a_wait_that_reaches_its_limit_gives_the_code_124() {
     let h = Harness::with_default_config("waitlimit");
     let id = h.submit(&["submit", "--", "sleep", "30"]);
+    h.until("the job starts", Duration::from_secs(45), || {
+        h.has_started(&id)
+    });
 
     let out = h.fairq(&["wait", &id, "--timeout", "2s"]);
     assert_eq!(out.status.code(), Some(124));
