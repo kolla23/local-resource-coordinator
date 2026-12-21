@@ -16,6 +16,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: the unit rows read the result of the mark (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts ends the pause, and the job stops before the next attempt (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-18: a debug build can hold a first attempt before its process, for the rows of issue #360.
+// Modified by the local-resource-coordinator fork, 2026-12-20: the debug-only switch before kill_what_the_job_left's check holds it until a file is there, for at most 60 s, in place of a pause (issue #357).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -462,10 +463,10 @@ pub(crate) fn check_what_the_job_left(
     }
 }
 
-/// Pauses `kill_what_the_job_left` before its check, in milliseconds. **This variable exists for
-/// the tests of fairq**, and a release build does not read it.
+/// Holds `kill_what_the_job_left` before its check until this file is there, for at most 60 s.
+/// **This variable exists for the tests of fairq**, and a release build does not read it.
 #[cfg(debug_assertions)]
-const PAUSE_BEFORE_LEFTOVER_KILL: &str = "FAIRQ_TEST_PAUSE_BEFORE_LEFTOVER_KILL_MS";
+const HOLD_BEFORE_LEFTOVER_KILL: &str = "FAIRQ_TEST_HOLD_BEFORE_LEFTOVER_KILL";
 
 /// Pauses the time limit's timer before its TERM, in milliseconds. **This variable exists for the
 /// tests of fairq**, and a release build does not read it.
@@ -480,14 +481,18 @@ pub(crate) fn kill_what_the_job_left(
     recorded_start: Option<u64>,
     recorded_ns: Option<(&str, u64)>,
 ) {
-    // A test makes the check slow here, as a hung `ps` does on macOS (#164); `fairq kill` runs the
-    // check without this function, so its own check is not paused.
+    // A test holds the check here, as a hung `ps` does on macOS (#164); `fairq kill` runs the
+    // check without this function, so its own check is not held.
     #[cfg(debug_assertions)]
-    if let Some(ms) = std::env::var(PAUSE_BEFORE_LEFTOVER_KILL)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        std::thread::sleep(Duration::from_millis(ms));
+    if let Ok(gate) = std::env::var(HOLD_BEFORE_LEFTOVER_KILL) {
+        log(&format!(
+            "job {id}: fairq holds the check of what the job left until {gate} is there because \
+             {HOLD_BEFORE_LEFTOVER_KILL} is set"
+        ));
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < end && !std::path::Path::new(&gate).exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     if check_what_the_job_left(id, pid, recorded_start, recorded_ns) == LeftGroup::TheJobs {
         unsafe {
