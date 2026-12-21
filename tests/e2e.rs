@@ -83,6 +83,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: the rows that slow recovery's check of what a job left hold it until they make a file, and only a 30 s limit bounds their first command (issue #357).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the row that signals `fairq wait` checks the words of the wait's own trap (issue #380).
 // Modified by the local-resource-coordinator fork, 2026-12-21: the row of a follow whose limit comes in the step that moved output lets its job stop first and holds that step with a pipe it does not read, and the row of a wait that reaches its limit lets its job start first (issue #248).
+// Modified by the local-resource-coordinator fork, 2026-12-21: a row signals `fairq status --follow` once it follows its job, and checks the words of its own trap (issue #381).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -1243,6 +1244,54 @@ fn a_signal_to_the_wait_gives_the_code_of_a_broken_wait() {
         h.state_of(&id),
         "running",
         "a signal to the wait must not stop the job"
+    );
+    h.stop(&id);
+}
+
+/// A signal stops `fairq status --follow` and not its job, once the follow passed output on: only
+/// its loop does that, after its own trap. The trap before the wait says other words (#381).
+#[test]
+fn a_signal_to_a_follow_that_began_stops_the_wait_and_not_the_job() {
+    let h = Harness::with_default_config("followsig");
+    let job = [
+        "submit",
+        "--",
+        TESTJOB,
+        "print",
+        "the-job-began",
+        "--stderr",
+        "sleep",
+        "60",
+    ];
+    let id = h.submit(&job);
+    h.until("the job starts", Duration::from_secs(45), || {
+        h.has_started(&id)
+    });
+
+    let mut child = h.spawn(&["status", &id, "--follow"]);
+    let said = Said::of(child.stderr.take().expect("the stderr is a pipe"));
+    h.until(
+        "the follow passes the output of its job on",
+        Duration::from_secs(30),
+        || said.has("the-job-began\n"),
+    );
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = wait_run(child, "a signal to `fairq status --follow`");
+    let said = said.whole();
+    assert_eq!(out.status.code(), Some(122), "{said}");
+    assert!(
+        said.ends_with(&format!(
+            "\nfairq: this wait stops. The job {id} continues, because this command did not \
+             start it.\n\
+             fairq: to stop the job, run `fairq kill {id}`. To read the output again, run \
+             `fairq status {id} --follow`.\n"
+        )),
+        "the follow must end by its own trap and give the command that follows again: {said}"
+    );
+    assert_eq!(
+        h.state_of(&id),
+        "running",
+        "a signal to the follow must not stop the job"
     );
     h.stop(&id);
 }
