@@ -40,6 +40,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-19: fairq wait, status --wait and status --follow catch a signal from their start, and submit --wait from its Submit (issue #355).
 // Modified by the local-resource-coordinator fork, 2026-12-19: a wait says that the coordinator stopped only once a coordinator answered its command (issue #274).
 // Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of one job's id that another record carries, as a name or as its pipeline, is left to a coordinator, and an empty value is refused (issue #271).
+// Modified by the local-resource-coordinator fork, 2026-12-21: with no coordinator, fairq wait --next keeps the id that the disk gave for the start of an id, and reads the other records at its first look only (issue #382).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -1888,6 +1889,8 @@ fn wait_for_the_next(
         .iter()
         .map(|_| ReasonReporter::new(args.json || args.quiet))
         .collect();
+    // The full id that the disk gave for each value: a look by it reads no other record (#382).
+    let mut held: Vec<Option<String>> = vec![None; ids.len()];
 
     loop {
         if wait_was_interrupted() {
@@ -1926,8 +1929,11 @@ fn wait_for_the_next(
                     there = false;
                     answer
                 }
-                None => match find_id_on_disk(raw)? {
-                    JobOnDisk::Found(id) => crate::job::read_status(&paths::job_dir(&id)?).ok(),
+                None => match find_id_on_disk(held[n].as_deref().unwrap_or(raw))? {
+                    JobOnDisk::Found(id) => {
+                        held[n] = Some(id.to_string());
+                        crate::job::read_status(&paths::job_dir(&id)?).ok()
+                    }
                     JobOnDisk::NoSuchId => None,
                     // A name lives in the coordinator, so it keeps its wait for the time that a
                     // wait gives a new coordinator (#264).
