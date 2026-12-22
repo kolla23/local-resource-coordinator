@@ -17,6 +17,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts ends the pause, and the job stops before the next attempt (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-18: a debug build can hold a first attempt before its process, for the rows of issue #360.
 // Modified by the local-resource-coordinator fork, 2026-12-20: the debug-only switch before kill_what_the_job_left's check holds it until a file is there, for at most 60 s, in place of a pause (issue #357).
+// Modified by the local-resource-coordinator fork, 2026-12-22: a debug-only switch holds stop_process_group at the last check of its TERM grace until a file is there, for at most 60 s, for the tests (issue #215).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -370,6 +371,27 @@ fn watch_until_gone(pid: i32) {
     }
 }
 
+/// Holds the last check of `stop_process_group`'s TERM grace until this file is there, 60 s at
+/// most. **This variable exists for the tests of fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const HOLD_THE_END_OF_THE_GRACE: &str = "FAIRQ_TEST_HOLD_THE_END_OF_THE_GRACE";
+
+/// A test of fairq holds the stop of job `id` here, with its TERM sent and its KILL not yet (#215).
+#[cfg(debug_assertions)]
+fn hold_the_end_of_the_grace(id: uuid::Uuid) {
+    let Ok(gate) = std::env::var(HOLD_THE_END_OF_THE_GRACE) else {
+        return;
+    };
+    log(&format!(
+        "job {id}: fairq holds the end of the TERM grace until {gate} is there because \
+         {HOLD_THE_END_OF_THE_GRACE} is set"
+    ));
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < end && !std::path::Path::new(&gate).exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Stops each process of one process group.
 ///
 /// This function sends `SIGTERM`, waits a short time, then sends `SIGKILL`.
@@ -399,6 +421,11 @@ pub(crate) fn stop_process_group(
     // Give the job a short time to write its files and stop.
     for check in 0..20 {
         std::thread::sleep(Duration::from_millis(100));
+        // The hold comes before the last identity test, so no KILL follows it untested.
+        #[cfg(debug_assertions)]
+        if check == 19 {
+            hold_the_end_of_the_grace(id);
+        }
         if !is_the_job(pid) {
             // The rest of the group got the TERM too: it gets the rest of the grace to clean up.
             // ESRCH: no process is left in the group, so nothing is left to wait for.
