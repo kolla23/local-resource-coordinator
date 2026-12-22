@@ -84,6 +84,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: the row that signals `fairq wait` checks the words of the wait's own trap (issue #380).
 // Modified by the local-resource-coordinator fork, 2026-12-21: the row of a follow whose limit comes in the step that moved output lets its job stop first and holds that step with a pipe it does not read, and the row of a wait that reaches its limit lets its job start first (issue #248).
 // Modified by the local-resource-coordinator fork, 2026-12-21: a row signals `fairq status --follow` once it follows its job, and checks the words of its own trap (issue #381).
+// Modified by the local-resource-coordinator fork, 2026-12-21: a row for fairq wait --next with no coordinator, where a record that appears after the first look takes no job from the wait (issue #382).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -30157,6 +30158,94 @@ fn wait_next_goes_on_beside_a_name_that_went_unread() {
         check(row, right, &c, &out);
     }
 
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// With no coordinator, `fairq wait --next` keeps the job that the start of an id named: it reads
+/// the other records at its first look only, and a later record takes no job from it (#382).
+#[test]
+fn wait_next_keeps_the_job_that_a_short_id_named_with_no_coordinator() {
+    let h = Harness::with_default_config("nextheld");
+    let job = "11111111-0000-4000-8000-000000000001";
+    let queued = "22222222-0000-4000-8000-000000000002";
+    let write = |id: &str, name: &str, state: &str, reason: Option<&str>| {
+        let dir = h.job_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({
+            "id": id, "name": name, "state": state, "submitted_at": 1,
+            "sequence": 1, "started_at": 2, "finished_at": 3,
+            "pid": null, "exit_code": 0, "signal": null,
+            "cpu": 1, "mem": 1048576, "tags": ["test"],
+            "claim_source": "explicit", "cpu_source": "explicit",
+            "mem_source": "explicit", "usage": {"max_rss": 0, "cpu_secs": 0.0},
+            "forced": false, "error": null, "blocked_reason": reason,
+        });
+        std::fs::write(dir.join("new"), record.to_string()).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("status.json")).unwrap();
+    };
+    write(job, "first", "running", None);
+    write(queued, "second", "queued", Some("waits for the test"));
+
+    // The reason of the second job shows that the loop already looked at the first one.
+    let (one, two) = (&job[..8], &queued[..8]);
+    let values = ["wait", "--next", one, two, "--timeout", "20s"];
+    let (child, said) = a_fairq_wait_that_says(&h, &values);
+    let other = "33333333-0000-4000-8000-000000000003";
+    write(other, &job[..8], "running", None);
+    write(job, "first", "completed", None);
+
+    let out = wait_run(child, "the first job of the wait completed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.code() == Some(0) && stdout.starts_with("11111111: completed"),
+        "{out:?}, stderr: {}",
+        said.whole()
+    );
+}
+
+/// With no coordinator, `fairq wait --next` holds the job that the start of an id named: a job
+/// whose id starts alike takes no part later, and a folder that goes ends the wait with 127 (#382).
+#[test]
+fn wait_next_holds_its_job_beside_a_later_twin_and_says_when_the_folder_went() {
+    let job = "55555555-0000-4000-8000-000000000005";
+    let twin = "55555555-0000-4000-8000-000000000006";
+    let write = |h: &Harness, id: &str, state: &str, reason: Option<&str>| {
+        let dir = h.job_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = serde_json::json!({
+            "id": id, "name": "held", "state": state, "submitted_at": 1,
+            "sequence": 1, "started_at": 2, "finished_at": 3,
+            "pid": null, "exit_code": 0, "signal": null,
+            "cpu": 1, "mem": 1048576, "tags": ["test"],
+            "claim_source": "explicit", "cpu_source": "explicit",
+            "mem_source": "explicit", "usage": {"max_rss": 0, "cpu_secs": 0.0},
+            "forced": false, "error": null, "blocked_reason": reason,
+        });
+        std::fs::write(dir.join("new"), record.to_string()).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("status.json")).unwrap();
+    };
+    let mut wrong = Vec::new();
+    for case in ["twin", "gone"] {
+        let h = Harness::with_default_config(&format!("next{case}"));
+        write(&h, job, "queued", Some("waits for the test"));
+        let values = ["wait", "--next", &job[..8], "--timeout", "20s"];
+        let (child, said) = a_fairq_wait_that_says(&h, &values);
+        let (code, last) = if case == "twin" {
+            write(&h, twin, "running", None);
+            write(&h, job, "completed", None);
+            (0, "fairq: waits for the test\n")
+        } else {
+            // One step takes the folder and its record away, so no look meets a half of them.
+            std::fs::rename(h.job_dir(job), h.root.join("away")).unwrap();
+            (127, "fairq: there is no job with the id 55555555\n")
+        };
+        let out = wait_run(child, "the wait for the held job ended");
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), said.whole());
+        let result = stdout.starts_with("55555555: completed") == (case == "twin");
+        if out.status.code() != Some(code) || !result || !stderr.ends_with(last) {
+            wrong.push(format!("{case}: {out:?}, stderr: {stderr}"));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
