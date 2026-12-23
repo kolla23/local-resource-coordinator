@@ -86,6 +86,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-21: a row signals `fairq status --follow` once it follows its job, and checks the words of its own trap (issue #381).
 // Modified by the local-resource-coordinator fork, 2026-12-21: a row for fairq wait --next with no coordinator, where a record that appears after the first look takes no job from the wait (issue #382).
 // Modified by the local-resource-coordinator fork, 2026-12-22: the rows of recovery's TERM wait take no clock across a coordinator's start: two hold the end of the grace until they make a file, two begin their clock at an event after the start; the gap row starts its coordinator before its reader (issues #215, #384).
+// Modified by the local-resource-coordinator fork, 2026-12-22: a row counts the wait calls that a coordinator's starting thread makes from its socket until its first connection has its thread (issue #391).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -7479,6 +7480,122 @@ fn the_end_of_the_grace_is_held(h: &Harness, id: &str) {
     Harness::poll_until("the stop holds the end of its grace", FIRST_ANSWER, || {
         !h.log_lines(&line).is_empty()
     });
+}
+
+/// Builds the wait recorder (tests/fixtures/wait_record.c) in the row's own folder and gives the
+/// library; a machine with no C compiler ends the row here, as not evaluated.
+#[cfg(target_os = "linux")]
+fn the_wait_recorder(h: &Harness) -> PathBuf {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wait_record.c");
+    let library = h.root.join("libwait_record.so");
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .arg("-ldl")
+        .output()
+        .expect("not evaluated: this row needs a C compiler named `cc`");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    library
+}
+
+/// With a lost job whose leader runs and one whose leader ended, a coordinator's starting thread
+/// makes no wait call from its socket until its first connection has its thread (#391).
+#[test]
+#[cfg(target_os = "linux")]
+fn a_start_with_lost_jobs_makes_no_wait_call_before_its_first_connection_has_a_thread() {
+    // The recorder is shown to see a sleep by a pause that a debug build alone reads.
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to pause before the pid lock");
+        return;
+    }
+    let mut h = Harness::with_default_config("nowait");
+    // Built before a job starts: a row that ends here leaves no process behind.
+    let recorder = the_wait_recorder(&h);
+    let running = h.submit_unheld_job(&["sh", "-c", "trap '' TERM; sleep 600"]);
+    let (ended, leftover) = h.unheld_leftover_job();
+    h.kill_coordinator_and_supervisor(&running);
+    unsafe { libc::kill(ended.supervisor, libc::SIGKILL) };
+    Harness::poll_until(
+        "the second supervisor is gone",
+        Duration::from_secs(30),
+        || Harness::stopped(ended.supervisor),
+    );
+    unsafe { libc::kill(ended.leader, libc::SIGKILL) };
+    h.leader_collected(ended.leader, leftover.0);
+    assert!(Harness::runs(running.leader), "the first leader runs");
+
+    // From here on each fairq command of the row carries the recorder, the coordinator first.
+    let record = h.root.join("wait-calls.txt");
+    for (name, value) in [
+        ("LD_PRELOAD", &recorder),
+        ("FAIRQ_TEST_WAIT_RECORD", &record),
+    ] {
+        h.extra_env.push((name.into(), value.display().to_string()));
+    }
+    // A pause that the environment already asks for stays: the row counts calls, not time.
+    let pause = std::env::var("FAIRQ_TEST_PAUSE_BEFORE_PID_LOCK_MS").unwrap_or("50".into());
+    h.extra_env
+        .push(("FAIRQ_TEST_PAUSE_BEFORE_PID_LOCK_MS".into(), pause.clone()));
+    // The command that starts the coordinator gives its pid: the pid of the one that recovers.
+    let info = h.fairq_within(&["info", "--json"], FIRST_ANSWER);
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    let coordinator = info["pid"].as_i64().expect("the pid of the coordinator");
+
+    // Both hand-overs ran in this coordinator: each job ends failed, with the text of its branch.
+    for job in [&running, &ended] {
+        h.until("the job is failed", Duration::from_secs(30), || {
+            h.state_of(&job.id) == "failed"
+        });
+    }
+    let error_of = |job: &UnheldJob| h.record(&job.id)["error"].as_str().map(str::to_string);
+    assert!(
+        error_of(&running).is_some_and(|e| e.ends_with("; fairq stopped the job process")),
+        "the job whose leader ran is stopped by recovery: {:?}",
+        error_of(&running)
+    );
+    assert_eq!(
+        error_of(&ended).as_deref(),
+        Some(FINAL_BRANCH),
+        "the job whose leader ended is failed by the final branch"
+    );
+
+    let text = std::fs::read_to_string(&record).expect("the recorder wrote its file");
+    let own = format!("pid={coordinator} ");
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with(&own)).collect();
+    eprintln!("the starting thread of the coordinator: {lines:?}");
+    let slept_before = lines
+        .iter()
+        .find_map(|l| l.strip_prefix(&format!("{own}startup-begins slept-before ms=")))
+        .and_then(|ms| ms.parse::<u64>().ok());
+    assert!(
+        slept_before.is_some_and(|ms| ms >= pause.parse::<u64>().unwrap()),
+        "the recorder saw the pause of {pause} ms before the socket: {lines:?}"
+    );
+    let counted = lines
+        .iter()
+        .find_map(|l| l.strip_prefix(&format!("{own}startup-ends accept4 waits=")))
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("the starting thread came back to its accept after its first connection");
+    let waits: Vec<&&str> = lines.iter().filter(|l| l.contains(" WAIT ")).collect();
+    assert_eq!(
+        waits.len(),
+        counted,
+        "the recorder wrote a line for each wait it counted: {lines:?}"
+    );
+    assert!(
+        waits.is_empty(),
+        "the starting thread waited before its first connection had its thread: {waits:?}"
+    );
 }
 
 /// A slow check of what a collected leader left does not hold back the coordinator's first
