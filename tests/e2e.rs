@@ -7581,11 +7581,17 @@ fn a_start_with_lost_jobs_makes_no_wait_call_before_its_first_connection_has_a_t
         slept_before.is_some_and(|ms| ms >= pause.parse::<u64>().unwrap()),
         "the recorder saw the pause of {pause} ms before the socket: {lines:?}"
     );
-    assert!(
-        lines.iter().any(|l| l.contains(" startup-ends ")),
-        "the starting thread came back to its accept after its first connection: {lines:?}"
-    );
+    let counted = lines
+        .iter()
+        .find_map(|l| l.strip_prefix(&format!("{own}startup-ends accept4 waits=")))
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("the starting thread came back to its accept after its first connection");
     let waits: Vec<&&str> = lines.iter().filter(|l| l.contains(" WAIT ")).collect();
+    assert_eq!(
+        waits.len(),
+        counted,
+        "the recorder wrote a line for each wait it counted: {lines:?}"
+    );
     assert!(
         waits.is_empty(),
         "the starting thread waited before its first connection had its thread: {waits:?}"

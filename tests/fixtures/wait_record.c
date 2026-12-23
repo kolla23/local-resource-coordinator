@@ -29,20 +29,23 @@
 // accept4 (the connection has its thread by then), 3 after.
 static __thread int window;
 static __thread long slept_before;
+static __thread long waited;
 
-static void note(const char *what, const char *call, long ms) {
+static void note(const char *what, const char *call, const char *unit, long n) {
     const char *path = getenv("FAIRQ_TEST_WAIT_RECORD");
     int fd = path ? open(path, O_WRONLY | O_APPEND | O_CREAT, 0600) : -1;
     char line[160];
-    int size = snprintf(line, sizeof line, "pid=%d %s %s ms=%ld\n", getpid(), what, call, ms);
+    int size = snprintf(line, sizeof line, "pid=%d %s %s %s=%ld\n", getpid(), what, call, unit, n);
     if (fd >= 0 && write(fd, line, size) < 0) {
-        // The row reads the record and fails on a line that is not there.
+        // The row fails on a line that is not there: the last line counts the waits.
     }
     if (fd >= 0) close(fd);
 }
 
 static void waits(const char *call, long ms) {
-    if (window == 1 || window == 2) note("WAIT", call, ms);
+    if (window != 1 && window != 2) return;
+    waited++;
+    note("WAIT", call, "ms", ms);
 }
 
 // A sleep before the bind is added up, so the bind's line shows that the recorder sees sleeps.
@@ -70,7 +73,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
     int rc = REAL(bind)(fd, addr, len);
     if (rc == 0 && addr && addr->sa_family == AF_UNIX && window == 0) {
         window = 1;
-        note("startup-begins", "slept-before", slept_before);
+        note("startup-begins", "slept-before", "ms", slept_before);
     }
     return rc;
 }
@@ -78,7 +81,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
 int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags) {
     if (window == 2) {
         window = 3;
-        note("startup-ends", "accept4", 0);
+        note("startup-ends", "accept4", "waits", waited);
     }
     on_socket("accept4", fd, SO_RCVTIMEO, 0);
     int rc = REAL(accept4)(fd, addr, len, flags);
