@@ -85,6 +85,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-21: the row of a follow whose limit comes in the step that moved output lets its job stop first and holds that step with a pipe it does not read, and the row of a wait that reaches its limit lets its job start first (issue #248).
 // Modified by the local-resource-coordinator fork, 2026-12-21: a row signals `fairq status --follow` once it follows its job, and checks the words of its own trap (issue #381).
 // Modified by the local-resource-coordinator fork, 2026-12-21: a row for fairq wait --next with no coordinator, where a record that appears after the first look takes no job from the wait (issue #382).
+// Modified by the local-resource-coordinator fork, 2026-12-22: the rows of recovery's TERM wait take no clock across a coordinator's start: two hold the end of the grace until they make a file, two begin their clock at an event after the start; the gap row starts its coordinator before its reader (issues #215, #384).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -7053,7 +7054,25 @@ impl Harness {
             "the leftover outlives the coordinator"
         );
 
+        // The clock begins at the next coordinator's first answer, so its start is not timed.
+        let listed = self.fairq_within(&["list"], FIRST_ANSWER);
         let start = Instant::now();
+        assert!(
+            listed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        Harness::poll_until("the leftover is killed", Duration::from_secs(20), || {
+            Harness::stopped(leftover)
+        });
+        let took = start.elapsed();
+        eprintln!("answer-to-killed: {} ms", took.as_millis());
+        // The final branch KILLs at once and the rest of a 2 s grace takes 2000 ms or more:
+        // 1000 ms after the first answer tells the two apart (#215).
+        assert!(
+            took < Duration::from_millis(1000),
+            "the KILL must not wait a grace: {took:?}"
+        );
         self.until("the job is failed", Duration::from_secs(20), || {
             self.state_of(&job.id) == "failed"
         });
@@ -7072,17 +7091,6 @@ impl Harness {
             self.refusals_of(&job.id, job.leader),
             0,
             "the group passed its checks"
-        );
-        Harness::poll_until("the leftover is killed", Duration::from_secs(20), || {
-            Harness::stopped(leftover)
-        });
-        let took = start.elapsed();
-        eprintln!("recovery-to-killed: {} ms", took.as_millis());
-        // The final branch KILLs at once and the rest of a 2 s grace takes 2000 ms or more:
-        // 1000 ms only tells the two apart, so a slow start under load is no failure.
-        assert!(
-            took < Duration::from_millis(1000),
-            "the KILL must not wait a grace: {took:?}"
         );
     }
 }
@@ -7289,7 +7297,7 @@ fn a_coordinator_killed_in_recoverys_term_wait_leaves_the_job_to_the_next_recove
 #[test]
 #[cfg(unix)]
 fn recoverys_term_wait_does_not_delay_the_first_answer() {
-    let h = Harness::with_default_config("twfirst");
+    let mut h = Harness::with_default_config("twfirst");
     let job = h.submit_unheld_job(&["sh", "-c", "trap '' TERM; sleep 600"]);
     // The hook copies the record on disk as it runs, so the test sees what it saw.
     let copy = h.root.join("hook-record.json");
@@ -7306,15 +7314,19 @@ fn recoverys_term_wait_does_not_delay_the_first_answer() {
     ));
     h.kill_coordinator_and_supervisor(&job);
     assert!(Harness::runs(job.leader), "the leader runs");
+    let Some(gate) = hold_the_end_of_the_grace(&mut h) else {
+        return;
+    };
 
     let start = Instant::now();
-    let listed = h.fairq(&["list"]);
+    let listed = h.fairq_within(&["list"], FIRST_ANSWER);
     let took = start.elapsed();
+    the_end_of_the_grace_is_held(&h, &job.id);
     let on_disk = h.record(&job.id)["state"].clone();
     eprintln!("restart-to-answer: {} ms", took.as_millis());
     assert!(
         Harness::runs(job.leader),
-        "the answer must come inside the grace, before the KILL"
+        "the answer must come before the KILL, which the row holds"
     );
     assert_eq!(
         on_disk, "running",
@@ -7331,11 +7343,8 @@ fn recoverys_term_wait_does_not_delay_the_first_answer() {
         row.is_some_and(|r| r.contains("running")),
         "list shows the job running: {stdout}"
     );
-    // The grace is 2 s: 1000 ms tells an answer after the TERM wait from one before it.
-    assert!(
-        took < Duration::from_millis(1000),
-        "the first answer must not wait out the grace: {took:?}"
-    );
+    // The answer came while the stop was held before its KILL: only this line lets it end.
+    std::fs::write(&gate, "").unwrap();
 
     h.until("the job is failed", Duration::from_secs(20), || {
         h.state_of(&job.id) == "failed"
@@ -7415,8 +7424,8 @@ fn recovery_answers_after_its_term_reached_the_job() {
     });
 }
 
-/// The limit of a first command while recovery's check is held, under the hold's own 60 s: three
-/// times the 10 s the client gives a coordinator to start, so only a lost answer ends it (#357).
+/// The limit of a first command and of a wait beside one, under the holds' own 60 s: three times
+/// the 10 s the client gives a coordinator to start, so only a lost answer ends it (#357).
 #[cfg(unix)]
 const FIRST_ANSWER: Duration = Duration::from_secs(30);
 
@@ -7442,6 +7451,32 @@ fn hold_the_leftover_check(h: &mut Harness) -> Option<PathBuf> {
 fn the_leftover_check_is_held(h: &Harness, id: &str) {
     let line = format!("job {id}: fairq holds the check of what the job left");
     Harness::poll_until("recovery holds its check", FIRST_ANSWER, || {
+        !h.log_lines(&line).is_empty()
+    });
+}
+
+/// Holds the stop of a job at the last check of its TERM grace until the row makes the file this
+/// gives, or says the build has no such switch.
+#[cfg(unix)]
+fn hold_the_end_of_the_grace(h: &mut Harness) -> Option<PathBuf> {
+    // The switch exists in a debug build only.
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to hold the end of the grace");
+        return None;
+    }
+    let gate = h.root.join("end-of-grace");
+    h.extra_env.push((
+        "FAIRQ_TEST_HOLD_THE_END_OF_THE_GRACE".into(),
+        gate.display().to_string(),
+    ));
+    Some(gate)
+}
+
+/// Waits until the coordinator's log says that it holds the end of the TERM grace of job `id`.
+#[cfg(unix)]
+fn the_end_of_the_grace_is_held(h: &Harness, id: &str) {
+    let line = format!("job {id}: fairq holds the end of the TERM grace");
+    Harness::poll_until("the stop holds the end of its grace", FIRST_ANSWER, || {
         !h.log_lines(&line).is_empty()
     });
 }
@@ -7728,22 +7763,22 @@ fn a_lost_job_with_an_empty_group_is_failed_at_the_first_answer() {
 #[test]
 #[cfg(unix)]
 fn recovery_takes_a_kill_during_the_term_wait() {
-    let h = Harness::with_default_config("twkill");
+    let mut h = Harness::with_default_config("twkill");
     let job = h.submit_unheld_job(&["sh", "-c", "trap '' TERM; sleep 600"]);
     h.kill_coordinator_and_supervisor(&job);
     assert!(Harness::runs(job.leader), "the leader runs");
+    let Some(gate) = hold_the_end_of_the_grace(&mut h) else {
+        return;
+    };
 
     let start = Instant::now();
-    let out = h.fairq(&["kill", &job.id]);
+    let out = h.fairq_within(&["kill", &job.id], FIRST_ANSWER);
     let took = start.elapsed();
     eprintln!("kill-during-recovery: {} ms", took.as_millis());
+    the_end_of_the_grace_is_held(&h, &job.id);
     assert!(
         Harness::runs(job.leader),
-        "the kill must return inside the grace, before the KILL"
-    );
-    assert!(
-        took < Duration::from_millis(1000),
-        "the TERM wait must not hold the kill: {took:?}"
+        "the kill must return before the KILL, which the row holds"
     );
     assert_eq!(
         out.status.code(),
@@ -7757,6 +7792,8 @@ fn recovery_takes_a_kill_during_the_term_wait() {
         log.contains(&format!("job {id} received the signal 15")),
         "the kill must signal the group: {log}"
     );
+    // The kill was answered while the stop was held before its KILL: only this line lets it end.
+    std::fs::write(&gate, "").unwrap();
 
     Harness::poll_until("the job is failed", Duration::from_secs(20), || {
         h.record(&job.id)["state"].as_str() == Some("failed")
@@ -8069,17 +8106,19 @@ fn recovery_ends_the_term_wait_once_the_group_is_empty() {
     h.kill_coordinator_and_supervisor(&job);
     assert!(!Harness::stopped(job.leader), "the leader runs");
 
-    // The first command starts recovery; the record comes when recovery's signal step ends.
+    // The first command starts recovery. The clock begins when recovery's TERM ended the leader,
+    // after the coordinator's start; the record comes when recovery's signal step ends (#215).
+    let mut listed = h.spawn(&["list"]);
+    Harness::poll_until("the leader is stopped", FIRST_ANSWER, || {
+        Harness::stopped(job.leader)
+    });
     let start = Instant::now();
-    h.fairq(&["list"]);
     Harness::poll_until("the job is failed", Duration::from_secs(20), || {
         h.record(&job.id)["state"].as_str() == Some("failed")
     });
     let took = start.elapsed();
-    eprintln!("recovery-to-failed: {} ms", took.as_millis());
-    Harness::poll_until("the leader is stopped", Duration::from_secs(20), || {
-        Harness::stopped(job.leader)
-    });
+    eprintln!("leader-end-to-failed: {} ms", took.as_millis());
+    let _ = listed.wait();
     let record = h.record(&job.id);
     assert_eq!(record["state"].as_str(), Some("failed"));
     let error = record["error"].as_str().unwrap_or_default();
@@ -19594,6 +19633,8 @@ fn a_number_from_a_coordinator_that_stopped_gives_a_gap() {
     h.until("the coordinator goes away", Duration::from_secs(20), || {
         Harness::stopped(pid)
     });
+    // A command starts the next coordinator first, so the reader's limit covers the reader alone.
+    assert_ne!(h.coordinator_pid(), pid, "a new coordinator answers");
 
     let lines = events_lines(events_reader(
         &h,
