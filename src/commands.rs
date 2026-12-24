@@ -8088,6 +8088,10 @@ mod tests {
         });
         let notice = dropped_notice(&s, "stdout").expect("a file that is not complete says so");
         assert!(notice.contains("did not close"), "got: {notice}");
+        assert!(
+            !notice.contains("count above"),
+            "no count, so none is named: {notice}"
+        );
 
         // With a count as well, the reader gets both facts.
         s.logs_dropped = Some(LogsDropped {
@@ -8099,6 +8103,7 @@ mod tests {
         let notice = dropped_notice(&s, "stdout").unwrap();
         assert!(notice.contains("fairq removed"), "got: {notice}");
         assert!(notice.contains("did not close"), "got: {notice}");
+        assert!(notice.contains("count above"), "got: {notice}");
 
         // A file that is complete, with nothing removed, gives no notice.
         s.logs_dropped = None;
