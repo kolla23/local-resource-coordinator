@@ -41,6 +41,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-19: a wait says that the coordinator stopped only once a coordinator answered its command (issue #274).
 // Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of one job's id that another record carries, as a name or as its pipeline, is left to a coordinator, and an empty value is refused (issue #271).
 // Modified by the local-resource-coordinator fork, 2026-12-21: with no coordinator, fairq wait --next keeps the id that the disk gave for the start of an id, and reads the other records at its first look only (issue #382).
+// Modified by the local-resource-coordinator fork, 2026-12-23: the notices for a log file that is not complete name both causes, an output that did not close and a write that failed (issue #166).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -1441,13 +1442,16 @@ fn dropped_notice(status: &JobStatus, stream: &str) -> Option<String> {
     };
 
     if dropped.incomplete {
-        if !text.is_empty() {
-            text.push(' ');
+        // With no count above it, the sentence names none: a write that failed has none (#166).
+        if text.is_empty() {
+            text.push_str("... This file can be missing a part of the output: ");
+        } else {
+            text.push_str(" ... This file can be missing more than the count above: ");
         }
         text.push_str(
-            "... The output of this job did not close, so this file can be missing more \
-             than the count above. A process of the job kept the output open after the job \
-             stopped.",
+            "the output of this job did not close after the job stopped, or fairq could not \
+             write a part of it. `fairq status` says which only when the last attempt of the job \
+             met it.",
         );
     }
     Some(text)
@@ -1643,8 +1647,9 @@ fn print_status(s: &JobStatus, show_env: bool) -> Result<()> {
         if d.incomplete {
             println!("output:    a log file of this job is not complete.");
             println!(
-                "           The output did not close after the job stopped, so fairq could \
-                 not count what went. Start the job again if you need the full output."
+                "           The output did not close after the job stopped, or fairq could not \
+                 write a part of it, so fairq could not count what went. Start the job again if \
+                 you need the full output."
             );
         }
     }

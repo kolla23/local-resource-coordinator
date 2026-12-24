@@ -17,6 +17,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts stops the job before the next attempt (issue #329). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-19: the page names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of an id that another record carries counts as a name, and fairq finds no group in the records (issue #271). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write (issue #166). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -2007,6 +2008,15 @@ the file.
 Use `max_bytes = "0"` for no limit. The words `"none"`, `"never"` and
 `"unlimited"` do the same, and they are the words that `[defaults] timeout`
 takes. A job can then fill the disk.
+
+When fairq cannot write a part of the output, for example while the disk is
+full for a time, the job continues with its own exit code. Its record then says
+`logs_dropped.incomplete`. The field `error` names the log file and the write
+that failed only when the last attempt of the job met the fault. fairq writes
+that record when the job ends. When the disk is still full at that moment, the
+record cannot be written either: `fairq status` then gives the job as `failed`
+with the error `the supervisor stopped without a result`, and nothing names the
+output that is missing.
 
 ### When a change to the limit takes effect
 

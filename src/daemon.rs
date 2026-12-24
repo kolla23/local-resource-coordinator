@@ -19,6 +19,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-09: a cancel writes the record first, under the lock, and a record that fairq could not write leaves the job in the queue, with a refusal (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-10: a CancelMany stops in lifecycle::cancel_many: every job of the request leaves the queue under one lock (issue #339).
 // Modified by the local-resource-coordinator fork, 2026-12-14: a Submit that says `owned` gives its job to its connection (issue #347).
+// Modified by the local-resource-coordinator fork, 2026-12-23: a line of the log whose write fails is lost and ends nothing, and `say` writes a line to stderr the same way (issue #166).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -1952,7 +1953,7 @@ fn stop_lost_job(
         // A fault here must not leave the job active with its claim: end the coordinator, so
         // the next recovery fails the job and stops what it left.
         Err(_) => {
-            crate::supervisor::log_without_panic(&format!(
+            log(&format!(
                 "job {id}: a fault in fairq ended recovery's signal step; the coordinator stops \
                  now, and the next coordinator's recovery fails the job and stops what it left"
             ));
@@ -1971,7 +1972,7 @@ fn stop_lost_job(
             let status = job.status.clone();
             job::write_status(&dir, &status).ok();
             if mode == LostLeader::Ended {
-                crate::supervisor::log_without_panic(&format!(
+                log(&format!(
                     "job {id} was active but its processes are gone; the state is now failed"
                 ));
             }
@@ -1980,7 +1981,7 @@ fn stop_lost_job(
             crate::hook::fire_detached(&dir, &status);
             state.publish_changes();
         }
-        Some(job) => crate::supervisor::log_without_panic(&format!(
+        Some(job) => log(&format!(
             "job {id} is {} once recovery's signal step ended, so recovery leaves its record alone",
             job.status.state.as_str()
         )),
@@ -3484,13 +3485,20 @@ fn idle_watch(coord: Arc<Coordinator>, socket: std::path::PathBuf) {
     }
 }
 
-/// Writes one line to the log file of the coordinator.
-///
-/// The coordinator writes its stdout to that file, so `println` is sufficient.
+/// Writes one line to the log file of the coordinator, which is its stdout. A write that fails
+/// loses the line and ends nothing: `println!` panics then, also under the queue's lock (#166).
 pub fn log(message: &str) {
-    println!("[{}] {message}", sys::now_secs());
     use std::io::Write as _;
-    std::io::stdout().flush().ok();
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "[{}] {message}", sys::now_secs());
+    let _ = out.flush();
+}
+
+/// Writes one line to stderr, which is the log file of a supervisor, with no time before it. A
+/// write that fails loses the line and stops nothing, as in `log` (#166).
+pub fn say(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 #[cfg(test)]

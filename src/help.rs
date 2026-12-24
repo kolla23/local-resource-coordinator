@@ -12,6 +12,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: the state killed and FAIRQ_EXIT_CODE name the code of a job that a kill stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-19: the exit-codes topic names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the row for 124 names the wait for the start of a pipeline's id, which can end with 121 (issue #271).
+// Modified by the local-resource-coordinator fork, 2026-12-23: the topic on output names the record of a job whose output fairq could not write (issue #166).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -1778,6 +1779,13 @@ The log file becomes shorter at the moment that the output passes the limit.
 
 Make `[logs] max_bytes` larger for a job that must keep everything, or write
 the output of the job to a file of your own.
+
+When fairq cannot write a part of the output, for example while the disk is full
+for a time, the job continues. Its record then says `incomplete` in the field
+`logs_dropped`, and `error` names the log file and the write that failed only
+when the last attempt of the job met the fault. When the disk is still full as
+the job ends, that record cannot be written either, and `fairq status` says
+`failed` with the error `the supervisor stopped without a result`.
 
 The output of a job is a pipe
 -----------------------------
