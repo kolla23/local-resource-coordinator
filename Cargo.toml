@@ -5,6 +5,8 @@
 # Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 # Modified by the local-resource-coordinator fork, 2026-11-22: syn and proc-macro2
 # as dev-dependencies, for the check of coordinator answers (issue #238).
+# Modified by the local-resource-coordinator fork, 2026-12-24: no homepage; it
+# repeated the repository, and cargo 1.101 warns about that.
 [package]
 name = "fairq"
 # NOT the version of a release. `main` holds this number for ever, and no pull
@@ -16,7 +18,6 @@ edition = "2021"
 description = "fairq — shared admission control for independent local agents"
 license = "Apache-2.0"
 repository = "https://github.com/kolla23/local-resource-coordinator"
-homepage = "https://github.com/kolla23/local-resource-coordinator"
 documentation = "https://github.com/kolla23/local-resource-coordinator/tree/main/docs"
 readme = "README.md"
 keywords = ["queue", "scheduler", "jobs", "agents", "cli"]

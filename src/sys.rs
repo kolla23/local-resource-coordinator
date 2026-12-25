@@ -7,6 +7,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-03: group_members and process_uids forward to src/os/ (issue #115).
 // Modified by the local-resource-coordinator fork, 2026-11-03: the two forwarders lose their lint expectation, since the fix calls them; pid_namespace_identity forwards to src/os/ (issue #115).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-24: the test module is last, as clippy 1.101 asks; no item changed.
 //! This module reads the machine capacity and the current machine load.
 //! It also holds the process functions that fairq needs.
 //!
@@ -177,6 +178,45 @@ pub fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The resources that one process group uses now.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GroupUsage {
+    /// The memory of every process of the group, in bytes.
+    pub rss: u64,
+    /// The CPU time of every process of the group, in seconds.
+    pub cpu_secs: f64,
+    /// The number of processes in the group.
+    pub processes: usize,
+}
+
+pub fn group_usage(pgid: i32) -> GroupUsage {
+    crate::os::group_usage(pgid)
+}
+
+pub fn stamp_text(epoch_secs: u64) -> String {
+    crate::os::stamp_text(epoch_secs)
+}
+
+pub fn near_stamp_text(epoch_secs: u64, now: u64) -> String {
+    crate::os::near_stamp_text(epoch_secs, now)
+}
+
+pub fn rfc3339(epoch_secs: u64) -> String {
+    crate::os::rfc3339(epoch_secs)
+}
+
+pub fn clock_text(epoch_secs: u64) -> String {
+    crate::os::clock_text(epoch_secs)
+}
+
+pub fn stdin_is_terminal() -> bool {
+    crate::os::stdin_is_terminal()
+}
+
+pub fn terminal_size() -> Option<(usize, usize)> {
+    crate::os::terminal_size()
 }
 
 #[cfg(test)]
@@ -447,43 +487,4 @@ mod tests {
         assert_eq!(uids, Some(mine), "a child keeps the uids of its parent");
         assert!(process_uids(-1).is_none() && process_uids(0).is_none());
     }
-}
-
-/// The resources that one process group uses now.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct GroupUsage {
-    /// The memory of every process of the group, in bytes.
-    pub rss: u64,
-    /// The CPU time of every process of the group, in seconds.
-    pub cpu_secs: f64,
-    /// The number of processes in the group.
-    pub processes: usize,
-}
-
-pub fn group_usage(pgid: i32) -> GroupUsage {
-    crate::os::group_usage(pgid)
-}
-
-pub fn stamp_text(epoch_secs: u64) -> String {
-    crate::os::stamp_text(epoch_secs)
-}
-
-pub fn near_stamp_text(epoch_secs: u64, now: u64) -> String {
-    crate::os::near_stamp_text(epoch_secs, now)
-}
-
-pub fn rfc3339(epoch_secs: u64) -> String {
-    crate::os::rfc3339(epoch_secs)
-}
-
-pub fn clock_text(epoch_secs: u64) -> String {
-    crate::os::clock_text(epoch_secs)
-}
-
-pub fn stdin_is_terminal() -> bool {
-    crate::os::stdin_is_terminal()
-}
-
-pub fn terminal_size() -> Option<(usize, usize)> {
-    crate::os::terminal_size()
 }
