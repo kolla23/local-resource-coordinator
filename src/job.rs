@@ -5,6 +5,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-03: the record names the pid namespace of its pid, pid_ns and pid_ns_init_start (issue #115).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-20: a job record that is a FIFO is refused without a wait for a writer (issue #271).
+// Modified by the local-resource-coordinator fork, 2026-12-23: write_atomic removes its temporary file when the write or the sync of that file fails (issue #195), and logs_dropped.incomplete names a write of the output that failed (issue #166).
 //! This module holds the job state that fairq writes to the disk.
 //!
 //! The file `status.json` is the primary record of a job result. The supervisor
@@ -350,8 +351,8 @@ pub struct LogsDropped {
     /// went.
     ///
     /// A process of the job can hold the output open after the job stops. fairq
-    /// then writes the record and leaves the copy. The counts above are the
-    /// counts that arrived, and they are not the full quantity. Without this
+    /// then writes the record and leaves the copy. A write of the output can
+    /// fail too. The counts above are not the full quantity. Without this
     /// field, the record of that job says that the files are complete, and a
     /// reader that reads only the record believes it.
     #[serde(default)]
@@ -795,22 +796,31 @@ fn write_atomic_with(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result
         unique
     ));
 
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(bytes)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        // Step 1. Write the data to the disk now. If the machine loses power
-        // during a job, the status file must not be incomplete after the
-        // restart.
-        if sync {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    let written = f
+        .write_all(bytes)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            if !sync {
+                return Ok(());
+            }
+            // Step 1. Write the data to the disk now. If the machine loses power
+            // during a job, the status file must not be incomplete after the
+            // restart.
             f.sync_all()
-                .with_context(|| format!("writing {} to the disk", tmp.display()))?;
-        }
+                .with_context(|| format!("writing {} to the disk", tmp.display()))
+        });
+    drop(f);
+    // The file is this writer's own from its creation, so a failed step removes it (#195). A
+    // failed creation removes nothing: the name can then be the file of another writer.
+    if let Err(e) = written {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e);
     }
 
     // Step 2.

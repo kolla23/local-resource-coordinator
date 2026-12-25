@@ -87,6 +87,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-21: a row for fairq wait --next with no coordinator, where a record that appears after the first look takes no job from the wait (issue #382).
 // Modified by the local-resource-coordinator fork, 2026-12-22: the rows of recovery's TERM wait take no clock across a coordinator's start: two hold the end of the grace until they make a file, two begin their clock at an event after the start; the gap row starts its coordinator before its reader (issues #215, #384).
 // Modified by the local-resource-coordinator fork, 2026-12-22: a row counts the wait calls that a coordinator's starting thread makes from its socket until its first connection has its thread (issue #391).
+// Modified by the local-resource-coordinator fork, 2026-12-23: rows for a coordinator and a supervisor that cannot write their log (issue #166), and for a record whose write leaves no temporary file (issue #195).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -32076,10 +32077,20 @@ fn pause_with_no_word_leaves_the_file_while_a_coordinator_operates() {
     let said = String::from_utf8_lossy(&out.stderr);
     let after = std::fs::read_to_string(&file).unwrap_or_default();
     let named = said.contains(".paused.json.tmp.") && said.contains("File too large");
+    // The temporary file that got no byte must not stay beside the pause file (#195).
+    let left: Vec<String> = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
     if out.status.success() || !out.stdout.is_empty() || !named || after != RECORD {
         wrong.push(format!(
             "write-fails: the command gave {out:?}, and the file keeps {after}"
         ));
+    }
+    if !left.is_empty() {
+        wrong.push(format!("write-fails: the directory keeps {left:?}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -34871,4 +34882,509 @@ fn a_name_that_starts_another_id_is_not_read_as_that_id_with_no_coordinator() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// A log that cannot be written (#166), a record that cannot be written (#195)
+// ---------------------------------------------------------------------------
+
+/// The file size limit of the rows below: every record of a test fits under it.
+#[cfg(unix)]
+const LOG_LIMIT: u64 = 1 << 20;
+
+/// Fills `file` to `LOG_LIMIT`, so that a process under that limit cannot add a byte to it.
+#[cfg(unix)]
+fn fill_to_the_limit(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut text = "the fill of a test\n".repeat(LOG_LIMIT as usize / 19 + 1);
+    text.truncate(LOG_LIMIT as usize - 1);
+    text.push('\n');
+    std::fs::write(file, text).unwrap();
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Gives `cmd`, and each process that it starts, the file size limit `LOG_LIMIT`. SIGXFSZ is
+/// ignored, so a write past the limit gives EFBIG; the limit holds for root too.
+#[cfg(unix)]
+fn under_the_file_size_limit(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = LOG_LIMIT as libc::rlim_t;
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+}
+
+/// Starts the coordinator of `h` under the file size limit, and gives its pid.
+#[cfg(unix)]
+fn a_coordinator_under_the_file_size_limit(h: &Harness) -> i32 {
+    let mut first = h.command(&["info", "--json"]);
+    under_the_file_size_limit(&mut first);
+    let out = first.output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the coordinator starts: {said}");
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    info["pid"].as_i64().unwrap() as i32
+}
+
+/// Sets the soft file size limit of a live process, and gives the limits it had.
+#[cfg(target_os = "linux")]
+fn set_the_file_size_limit(pid: i32, soft: Option<libc::rlim_t>) -> libc::rlimit {
+    let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::prlimit(pid, libc::RLIMIT_FSIZE, std::ptr::null(), &mut old) },
+        0
+    );
+    let new = libc::rlimit {
+        rlim_cur: soft.unwrap_or(old.rlim_max),
+        ..old
+    };
+    assert_eq!(
+        unsafe { libc::prlimit(pid, libc::RLIMIT_FSIZE, &new, std::ptr::null_mut()) },
+        0
+    );
+    old
+}
+
+/// Checks that a log took no line once `fill_to_the_limit` filled it, or on macOS exactly one.
+#[cfg(unix)]
+fn the_full_log_took_no_line(log: &Path) {
+    // macOS tests the first write of a file opened for append against the offset 0, not against
+    // the end of the file, so the first line passes the limit there and the later ones do not.
+    let expected = usize::from(cfg!(target_os = "macos"));
+    let text = std::fs::read_to_string(log).unwrap();
+    let passed = text[LOG_LIMIT as usize..].lines().count();
+    assert_eq!(passed, expected, "the lines that the full log took");
+}
+
+/// A coordinator that cannot add a line to its log starts, answers and runs a job (#166): a
+/// print that fails must not end it. Its log is full to the limit before it starts.
+#[test]
+#[cfg(unix)]
+fn a_coordinator_that_cannot_write_its_log_answers_and_runs_a_job() {
+    let h = Harness::new("lognowrite", ABORT_CONFIG);
+    let log = h.root.join("state/fairq/run/daemon.log");
+    fill_to_the_limit(&log);
+    let pid = a_coordinator_under_the_file_size_limit(&h);
+    // A pause writes its line under the lock of the queue, and a start on the scheduler's thread.
+    h.ok(&["pause", "queue"]);
+    h.ok(&["resume", "queue", "--all"]);
+    let id = h.submit(&["submit", "--cpu", "1", "--mem", "64MB", "--", "true"]);
+    h.until("the job ends", Duration::from_secs(30), || {
+        h.state_of(&id) == "completed"
+    });
+    assert_eq!(h.coordinator_pid(), pid, "the same coordinator answers");
+    the_full_log_took_no_line(&log);
+
+    // Once the log can be written again, each line that it gains is whole and the last is the
+    // new one. How many earlier lines the buffer of stdout kept is the library's matter.
+    #[cfg(target_os = "linux")]
+    {
+        fn words(line: &str) -> Option<&str> {
+            let (secs, rest) = line.strip_prefix('[')?.split_once("] ")?;
+            secs.parse::<u64>().ok().map(|_| rest)
+        }
+        set_the_file_size_limit(pid, None);
+        h.ok(&["pause", "queue"]);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let added: Vec<&str> = text[LOG_LIMIT as usize..].lines().collect();
+        assert!(
+            text.ends_with('\n')
+                && added.iter().all(|line| words(line).is_some())
+                && added.last().copied().and_then(words)
+                    == Some("a person paused the queue; fairq starts no job"),
+            "the lines after the fill: {added:?}"
+        );
+    }
+}
+
+/// A record whose write fails leaves no temporary file in the directory of its job (#195), and
+/// a temporary name that another writer holds stays when its creation fails.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_record_that_cannot_be_written_leaves_no_temporary_file() {
+    let h = Harness::new("recordnotmp", ABORT_CONFIG);
+    let pid = a_coordinator_under_the_file_size_limit(&h);
+    h.ok(&["pause", "queue"]);
+    let id = h.submit(&["submit", "--cpu", "1", "--mem", "64MB", "--", "true"]);
+    let dir = h.job_dir(&id);
+    let temporary = || -> Vec<String> {
+        let names = std::fs::read_dir(&dir).unwrap().flatten();
+        let mut names: Vec<String> = names
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        names.sort();
+        names
+    };
+
+    // The temporary file is made, and its write fails: a limit of 0 lets no byte into a file.
+    let old = set_the_file_size_limit(pid, Some(0));
+    let out = h.fairq(&["cancel", &id]);
+    set_the_file_size_limit(pid, Some(old.rlim_cur));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let start = format!(".status.json.tmp.{pid}.");
+    let number = said.split(&start).nth(1).and_then(|rest| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok()
+    });
+    assert!(
+        said.contains(&stays_in_the_queue(&id)) && said.contains("File too large"),
+        "the write of the temporary file fails: {said}"
+    );
+    let number = number.unwrap_or_else(|| panic!("the refusal names the temporary file: {said}"));
+    assert_eq!(
+        temporary(),
+        Vec::<String>::new(),
+        "after a write that failed"
+    );
+
+    // The next writes of this coordinator find their temporary names taken.
+    let mut planted: Vec<String> = (number + 1..=number + 50)
+        .map(|n| format!("{start}{n}"))
+        .collect();
+    planted.sort();
+    for name in &planted {
+        std::fs::write(dir.join(name), "of another writer").unwrap();
+    }
+    let out = h.fairq(&["cancel", &id]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        said.contains(&stays_in_the_queue(&id)) && said.contains("File exists"),
+        "the creation of the temporary file fails: {said}"
+    );
+    assert_eq!(temporary(), planted, "after a creation that failed");
+    for name in &planted {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    h.ok(&["cancel", &id]);
+    assert_eq!(h.state_of(&id), "cancelled");
+}
+
+/// `fairq pause` refuses, and keeps no request, when the coordinator cannot save it: a pause that
+/// is not on the disk goes away with the coordinator, and jobs start.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pause_that_cannot_be_saved_is_refused_and_leaves_no_request() {
+    let h = Harness::new("pausenosave", ABORT_CONFIG);
+    let pid = a_coordinator_under_the_file_size_limit(&h);
+    let file = h.root.join("state/fairq/run/paused.json");
+    let refused = |args: &[&str]| {
+        let old = set_the_file_size_limit(pid, Some(0));
+        let out = h.fairq(args);
+        set_the_file_size_limit(pid, Some(old.rlim_cur));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(1)
+                && out.stdout.is_empty()
+                && said.contains("fairq made no pause request")
+                && said.contains(".paused.json.tmp.")
+                && said.contains("File too large"),
+            "{args:?} must be refused: {out:?}"
+        );
+    };
+    let state =
+        || -> serde_json::Value { serde_json::from_str(&h.ok(&["pause", "--json"])).unwrap() };
+
+    refused(&["pause", "queue"]);
+    refused(&["pause", "lock", "gpu0"]);
+    assert!(!file.exists(), "nothing is paused on the disk");
+    let now = state();
+    assert_eq!(now["paused"], false, "{now}");
+    assert_eq!(now["locks"], serde_json::json!([]), "{now}");
+    let id = h.submit(&["submit", "--lock", "gpu0", "--", "true"]);
+    h.until(
+        "the queue and the lock run",
+        Duration::from_secs(30),
+        || h.state_of(&id) == "completed",
+    );
+
+    // A request that stood before the refusal still stands, in the file and in the answer.
+    h.ok(&["pause", "queue", "--reason", "the first"]);
+    let before = std::fs::read_to_string(&file).unwrap();
+    refused(&["pause", "queue", "--reason", "the second"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    let now = state();
+    assert_eq!(now["pauses"].as_array().map(Vec::len), Some(1), "{now}");
+    assert_eq!(now["pauses"][0]["reason"], "the first", "{now}");
+}
+
+/// `fairq resume` and `fairq abort` take effect when the coordinator cannot save the pause
+/// record, and each says so and gives the code 1.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_resume_and_an_abort_that_cannot_be_saved_take_effect_and_say_so() {
+    let h = Harness::new("resumenosave", ABORT_CONFIG);
+    let pid = a_coordinator_under_the_file_size_limit(&h);
+    let file = h.root.join("state/fairq/run/paused.json");
+    let not_saved = |args: &[&str], words: &str| -> String {
+        let old = set_the_file_size_limit(pid, Some(0));
+        let out = h.fairq(args);
+        set_the_file_size_limit(pid, Some(old.rlim_cur));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(1) && said.contains(words) && said.contains("File too large"),
+            "{args:?} must say that it is not saved: {out:?}"
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let parsed = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+    let made = || -> String {
+        let receipt = parsed(&h.ok(&["pause", "queue", "--json"]));
+        receipt["pause_id"].as_str().unwrap().to_string()
+    };
+    let standing = || -> Vec<String> {
+        let now = parsed(&h.ok(&["pause", "--json"]));
+        let ids = now["pauses"].as_array().unwrap().iter();
+        ids.map(|p| p["pause_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let in_file = |id: &str| std::fs::read_to_string(&file).unwrap().contains(id);
+    const RESUME: &str = "fairq could not save this change of the pause record";
+    const ABORT: &str = "the queue is paused, but fairq could not save the pause";
+
+    let (one, two, three) = (made(), made(), made());
+    let said = not_saved(&["resume", "queue", "--pause", &one], RESUME);
+    assert!(said.contains(&format!("pause {one} is ended")), "{said}");
+    let page = parsed(&not_saved(
+        &["resume", "queue", "--pause", &two, "--json"],
+        RESUME,
+    ));
+    assert_eq!(page["resumed"][0]["pause_id"], two.as_str(), "{page}");
+    let why = page["not_saved"].as_str().unwrap_or_default();
+    assert!(why.contains("File too large"), "{page}");
+    assert_eq!(standing(), std::slice::from_ref(&three));
+    assert!(
+        in_file(&one) && in_file(&two),
+        "the file is the earlier one"
+    );
+    // The same command again, once the file can be written, saves the change.
+    h.ok(&["resume", "queue", "--pause", &one]);
+    assert!(!in_file(&one) && !in_file(&two) && in_file(&three));
+
+    // The last request ends with a deletion of the file, which can fail as well.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let out = h.fairq(&["resume", "queue", "--all"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(1) && said.contains(RESUME),
+        "a deletion that fails: {out:?}"
+    );
+    assert_eq!(standing(), Vec::<String>::new());
+    std::fs::remove_dir(&file).unwrap();
+
+    let said = not_saved(&["abort", "--all"], ABORT);
+    assert!(said.contains("The queue is paused"), "{said}");
+    let page = parsed(&not_saved(&["abort", "--all", "--json"], ABORT));
+    let why = page["pause_not_saved"].as_str().unwrap_or_default();
+    assert!(why.contains("File too large"), "{page}");
+    let kept = standing();
+    assert_eq!(kept.len(), 2, "each abort holds the queue: {kept:?}");
+    assert!(!file.exists(), "no pause is on the disk");
+    // The next pause that can be saved saves the requests of the aborts too.
+    made();
+    assert!(kept.iter().all(|id| in_file(id)));
+}
+
+/// A job that waits behind a holder, while its `supervisor.log` is full to the limit that its
+/// supervisor inherits: that supervisor writes its records and cannot add to its log.
+#[cfg(unix)]
+struct AJobWithAFullLog {
+    h: Harness,
+    id: String,
+    gate: PathBuf,
+    ran: PathBuf,
+}
+
+#[cfg(unix)]
+impl AJobWithAFullLog {
+    /// `command` gets the path of a file to make as `$0`. `{RAN}` in it is that path.
+    fn new(name: &str, command: &[&str]) -> Self {
+        let h = Harness::new(name, ABORT_CONFIG);
+        a_coordinator_under_the_file_size_limit(&h);
+        let (gate, ran) = (h.root.join("go"), h.root.join("ran"));
+        let wait = format!("until [ -e {} ]; do sleep 0.05; done", gate.display());
+        let holder = h.submit(&[
+            "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", &wait,
+        ]);
+        h.until("the holder runs", Duration::from_secs(30), || {
+            h.state_of(&holder) == "running"
+        });
+        let command: Vec<String> = command
+            .iter()
+            .map(|word| word.replace("{RAN}", ran.to_str().unwrap()))
+            .collect();
+        let mut args = vec!["submit", "--cpu", "1", "--mem", "64MB", "--"];
+        args.extend(command.iter().map(String::as_str));
+        let id = h.submit(&args);
+        assert_eq!(h.state_of(&id), "queued", "the job waits behind the holder");
+        fill_to_the_limit(&h.job_dir(&id).join("supervisor.log"));
+        Self { h, id, gate, ran }
+    }
+
+    /// Plants a wrong `[logs] max_bytes`. The supervisor says so in two writes at its start, and
+    /// the first takes the one line that macOS lets pass, so each later print fails there too.
+    fn with_a_wrong_log_limit(self) -> Self {
+        self.h
+            .write_config(&format!("{ABORT_CONFIG}[logs]\nmax_bytes = \"5\"\n"));
+        self
+    }
+
+    /// Lets the holder end, waits for the end of the job, and gives its record, read from the
+    /// disk: a fairq command can refuse the config file that a row planted.
+    fn ended(&self) -> serde_json::Value {
+        std::fs::write(&self.gate, "").unwrap();
+        Harness::poll_until("the job ends", Duration::from_secs(60), || {
+            let state = self.h.record(&self.id)["state"]
+                .as_str()
+                .map(str::to_string);
+            matches!(state.as_deref(), Some("completed" | "failed" | "killed"))
+        });
+        the_full_log_took_no_line(&self.h.job_dir(&self.id).join("supervisor.log"));
+        self.h.record(&self.id)
+    }
+}
+
+/// A job whose program is gone at its start says so in its record, also when its supervisor
+/// cannot write its log (#166): a print that fails must not end the supervisor.
+#[test]
+#[cfg(unix)]
+fn a_supervisor_that_cannot_write_its_log_says_why_its_job_did_not_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let program = std::env::temp_dir().join(format!("fairq-gone-{}", std::process::id()));
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let job =
+        AJobWithAFullLog::new("supnospawn", &[program.to_str().unwrap()]).with_a_wrong_log_limit();
+    std::fs::remove_file(&program).unwrap();
+    let record = job.ended();
+    job.h.write_config(ABORT_CONFIG);
+    let error = record["error"].as_str().unwrap_or_default();
+    assert_eq!(record["state"], "failed", "{record}");
+    assert!(
+        error.starts_with(&format!("fairq could not start `{}`", program.display())),
+        "the record says why: {error}"
+    );
+}
+
+/// A job runs with the default values when its supervisor can read no config file, also when
+/// that supervisor cannot write its log (#166).
+#[test]
+#[cfg(unix)]
+fn a_supervisor_that_cannot_write_its_log_runs_its_job_without_a_config_file() {
+    let job = AJobWithAFullLog::new("supnoconfig", &["sh", "-c", ": > {RAN}"]);
+    // Bytes that are no text give a message of one line, and `ended` counts the lines of the log.
+    std::fs::write(job.h.root.join("cfg/fairq.toml"), b"\xff\n").unwrap();
+    let record = job.ended();
+    job.h.write_config(ABORT_CONFIG);
+    let error = record["error"].as_str().unwrap_or_default();
+    assert!(job.ran.exists(), "the job ran: {record}");
+    assert_eq!(record["state"], "completed", "{record}");
+    assert!(
+        error.contains("SO NO LIMIT OPERATES"),
+        "the record: {error}"
+    );
+}
+
+/// A job runs with the default limit of its output when `[logs] max_bytes` is wrong at its
+/// start, also when its supervisor cannot write its log (#166).
+#[test]
+#[cfg(unix)]
+fn a_supervisor_that_cannot_write_its_log_runs_its_job_with_the_default_log_limit() {
+    let job = AJobWithAFullLog::new("supnolimit", &["sh", "-c", ": > {RAN}"]);
+    // A second job, whose supervisor can write its log, shows that this file reaches the fault.
+    let control = job
+        .h
+        .submit(&["submit", "--cpu", "1", "--mem", "64MB", "--", "true"]);
+    let job = job.with_a_wrong_log_limit();
+    let record = job.ended();
+    Harness::poll_until("the second job ends", Duration::from_secs(60), || {
+        job.h.record(&control)["state"] == "completed"
+    });
+    job.h.write_config(ABORT_CONFIG);
+    let said = std::fs::read_to_string(job.h.job_dir(&control).join("supervisor.log")).unwrap();
+    assert!(
+        said.contains("This job uses the default limit."),
+        "the supervisor of the second job: {said}"
+    );
+    assert!(job.ran.exists(), "the job ran: {record}");
+    assert_eq!(record["state"], "completed", "{record}");
+}
+
+/// A job continues when its output file is full and its supervisor cannot write its log (#166):
+/// the print about it must not end the copy, and the record says what that log could not.
+#[test]
+#[cfg(unix)]
+fn a_supervisor_that_cannot_write_its_log_lets_a_job_with_a_full_output_file_continue() {
+    // 3 MB on stdout: the file of the output takes no more than the first `LOG_LIMIT` bytes.
+    let script = "head -c 3000000 /dev/zero | tr '\\000' x; echo more; : > {RAN}";
+    let job = AJobWithAFullLog::new("supfullout", &["sh", "-c", script]).with_a_wrong_log_limit();
+    let record = job.ended();
+    job.h.write_config(ABORT_CONFIG);
+    let kept = std::fs::metadata(job.h.job_dir(&job.id).join("stdout.log")).unwrap();
+    // Not `==`: a system may refuse the whole write that crosses the limit, and not take a part.
+    assert!(kept.len() <= LOG_LIMIT, "the write of the output failed");
+    assert!(job.ran.exists(), "the job continued to its end: {record}");
+    the_record_names_the_output_that_was_not_saved(&record);
+}
+
+/// Checks the record of a job that lost output to a write that failed: the job completed with
+/// its own exit code, and the record says that a log file is not complete and names the write.
+#[cfg(unix)]
+fn the_record_names_the_output_that_was_not_saved(record: &serde_json::Value) {
+    let error = record["error"].as_str().unwrap_or_default();
+    assert_eq!(record["state"], "completed", "{record}");
+    assert_eq!(record["exit_code"], 0, "{record}");
+    assert_eq!(record["logs_dropped"]["incomplete"], true, "{record}");
+    assert!(
+        error.contains("could not save all the output")
+            && error.contains("stdout.log: ")
+            && error.contains("File too large"),
+        "the record names the write that failed: {error}"
+    );
+}
+
+/// A job whose output cannot be saved says so in its record (#166), also when `supervisor.log`
+/// takes the line; `fairq status` and `fairq logs` name no process that kept the output open.
+#[test]
+#[cfg(unix)]
+fn a_job_whose_output_cannot_be_saved_says_so_in_its_record() {
+    let h = Harness::new("outnotsaved", ABORT_CONFIG);
+    a_coordinator_under_the_file_size_limit(&h);
+    // 3 MB of lines on stdout: the file of the output takes the first `LOG_LIMIT` bytes.
+    let script = "yes | head -c 3000000";
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", script,
+    ]);
+    Harness::poll_until("the job ends", Duration::from_secs(60), || {
+        let state = h.record(&id)["state"].as_str().map(str::to_string);
+        matches!(state.as_deref(), Some("completed" | "failed" | "killed"))
+    });
+    the_record_names_the_output_that_was_not_saved(&h.record(&id));
+    let log = std::fs::read_to_string(h.job_dir(&id).join("supervisor.log")).unwrap();
+    assert!(
+        log.contains("writing the output of the job"),
+        "the supervisor's log took the line: {log}"
+    );
+    let status = h.ok(&["status", &id, "--no-logs"]);
+    let logs = h.fairq(&["logs", &id, "--tail", "1"]);
+    let notice = String::from_utf8_lossy(&logs.stderr).into_owned();
+    for said in [status, notice] {
+        assert!(
+            said.contains("or fairq could not write a part of it")
+                && !said.contains("A process of the job kept"),
+            "a reader learns that a file is not complete, and no cause that did not happen: {said}"
+        );
+    }
 }

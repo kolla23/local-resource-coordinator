@@ -1,4 +1,5 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-23: logs_dropped.incomplete names its second cause, a write of the output that failed (issue #166).
 //! This module holds the JSON Schema for the two formats that fairq publishes.
 //!
 //! An agent reads a schema to write a job file, or to read the `--json` output.
@@ -449,7 +450,7 @@ pub const STATUS: &str = r##"{
         "stderr_bytes": { "type": "integer", "description": "The bytes that fairq did not keep from stderr.log." },
         "stderr_lines": { "type": "integer", "description": "The lines that fairq did not keep from stderr.log." },
         "limit": { "type": "integer", "description": "The limit in bytes that operated, from [logs] max_bytes." },
-        "incomplete": { "type": "boolean", "description": "True when fairq could not complete a log file, and could not count what went. A process of the job held the output open after the job stopped. The counts above are then the counts that arrived, and not the full quantity." }
+        "incomplete": { "type": "boolean", "description": "True when fairq could not complete a log file, and could not count what went. A process of the job held the output open after the job stopped, or fairq could not write a part of the output; `error` names the cause only when the last attempt met it. The counts above are then the counts that arrived, and not the full quantity." }
       }
     },
     "dedupe_key": {

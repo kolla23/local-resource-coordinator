@@ -12,6 +12,8 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: the state killed and FAIRQ_EXIT_CODE name the code of a job that a kill stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-19: the exit-codes topic names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355).
 // Modified by the local-resource-coordinator fork, 2026-12-20: the row for 124 names the wait for the start of a pipeline's id, which can end with 121 (issue #271).
+// Modified by the local-resource-coordinator fork, 2026-12-23: the topic on output names the record of a job whose output fairq could not write (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-24: the topics on pause and abort name a pause that fairq could not save (issue #166).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -742,6 +744,12 @@ What survives
 
 The pause is a file beside the job records, so it survives a coordinator that
 stops. A new coordinator reads it and the queue stays paused.
+
+If fairq cannot write that file, for example on a full disk, `fairq pause` makes
+no request and gives the code 1. `fairq resume` and `fairq abort` still do their
+work. They say that it is not saved, and they give the code 1: a coordinator
+that starts later reads the earlier file. With `--json`, `not_saved` (resume)
+and `pause_not_saved` (abort) give the reason.
 
 If fairq cannot read that file, it HOLDS the queue and says so. A file that fairq
 cannot read can hold a pause, and fairq does not know. That hold is the request
@@ -1779,6 +1787,13 @@ The log file becomes shorter at the moment that the output passes the limit.
 Make `[logs] max_bytes` larger for a job that must keep everything, or write
 the output of the job to a file of your own.
 
+When fairq cannot write a part of the output, for example while the disk is full
+for a time, the job continues. Its record then says `incomplete` in the field
+`logs_dropped`, and `error` names the log file and the write that failed only
+when the last attempt of the job met the fault. When the disk is still full as
+the job ends, that record cannot be written either, and `fairq status` says
+`failed` with the error `the supervisor stopped without a result`.
+
 The output of a job is a pipe
 -----------------------------
 
@@ -1934,7 +1949,9 @@ The pause and each cancel go to the disk before the answer, so a coordinator
 that stops during the command leaves no cancelled job that comes back. If the
 connection ends during the command, run `fairq abort` again for the rest. A
 record that fairq could not write is not counted as cancelled: the job stays in
-the queue, the answer names it, and the exit code is 1.
+the queue, the answer names it, and the exit code is 1. A pause that fairq could
+not write holds the queue only while this coordinator operates: the command says
+so, and the exit code is 1.
 
 Steps 1 to 3 happen in one request to the coordinator, which does the first
 two under one lock. No job can start between the pause and the cancel, and

@@ -19,6 +19,8 @@
 // Modified by the local-resource-coordinator fork, 2026-12-09: a cancel writes the record first, under the lock, and a record that fairq could not write leaves the job in the queue, with a refusal (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-10: a CancelMany stops in lifecycle::cancel_many: every job of the request leaves the queue under one lock (issue #339).
 // Modified by the local-resource-coordinator fork, 2026-12-14: a Submit that says `owned` gives its job to its connection (issue #347).
+// Modified by the local-resource-coordinator fork, 2026-12-23: a line of the log whose write fails is lost and ends nothing, and `say` writes a line to stderr the same way (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-24: a pause that cannot be saved is refused, and the answer to a resume says when it was not saved (issue #166).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -993,6 +995,7 @@ impl State {
         reader: Option<&[crate::job::Ancestor]>,
         receipt: Option<crate::proto::PauseReceipt>,
         resumed: Option<Vec<crate::pause::PauseView>>,
+        not_saved: Option<String>,
     ) -> Response {
         Response::PauseState {
             queue: crate::pause::for_an_earlier_cli(&self.paused.queue),
@@ -1001,18 +1004,19 @@ impl State {
             since: self.paused.since(),
             receipt,
             resumed,
+            not_saved,
         }
     }
 
-    /// Writes the pause file after a change.
+    /// Writes the pause file after a change, and gives the reason when it could not.
     ///
     /// A pause that stays in this process only would go away with the
     /// coordinator, and the queue would start work behind the person who asked
     /// for a quiet machine. See the `pause` module.
-    pub fn save_pause(&self) {
-        if let Err(e) = self.paused.write() {
-            log(&format!("fairq could not write the pause record: {e:#}"));
-        }
+    pub fn save_pause(&self) -> Option<String> {
+        let why = format!("{:#}", self.paused.write().err()?);
+        log(&format!("fairq could not write the pause record: {why}"));
+        Some(why)
     }
 
     /// Says why a submission cannot take this id, or `None` when no job and no submission
@@ -1952,7 +1956,7 @@ fn stop_lost_job(
         // A fault here must not leave the job active with its claim: end the coordinator, so
         // the next recovery fails the job and stops what it left.
         Err(_) => {
-            crate::supervisor::log_without_panic(&format!(
+            log(&format!(
                 "job {id}: a fault in fairq ended recovery's signal step; the coordinator stops \
                  now, and the next coordinator's recovery fails the job and stops what it left"
             ));
@@ -1971,7 +1975,7 @@ fn stop_lost_job(
             let status = job.status.clone();
             job::write_status(&dir, &status).ok();
             if mode == LostLeader::Ended {
-                crate::supervisor::log_without_panic(&format!(
+                log(&format!(
                     "job {id} was active but its processes are gone; the state is now failed"
                 ));
             }
@@ -1980,7 +1984,7 @@ fn stop_lost_job(
             crate::hook::fire_detached(&dir, &status);
             state.publish_changes();
         }
-        Some(job) => crate::supervisor::log_without_panic(&format!(
+        Some(job) => log(&format!(
             "job {id} is {} once recovery's signal step ended, so recovery leaves its record alone",
             job.status.state.as_str()
         )),
@@ -2299,7 +2303,7 @@ fn handle(coord: &Arc<Coordinator>, request: Request, peer: Option<i32>) -> Resp
         Request::PauseState => {
             let reader = issuer_chain(coord, peer);
             let state = coord.state.lock().unwrap();
-            state.pause_state(reader.as_deref(), None, None)
+            state.pause_state(reader.as_deref(), None, None, None)
         }
         Request::Abort {
             scope,
@@ -2453,39 +2457,55 @@ fn handle_pause(
 
     let mut state = coord.state.lock().unwrap();
 
-    let (created, id) = match target {
+    // The file goes first and the memory follows: a pause that fairq cannot save would go away
+    // with this coordinator, so fairq makes none and says so.
+    let mut next = state.paused.clone();
+    let (created, id, done) = match target {
         PauseTarget::Queue => {
-            let created = state.paused.add_queue(record);
-            log("a person paused the queue; fairq starts no job");
-            (created, state.paused.queue.last().map(|r| r.id.clone()))
+            let created = next.add_queue(record);
+            let done = String::from("a person paused the queue; fairq starts no job");
+            (created, next.queue.last().map(|r| r.id.clone()), done)
         }
         PauseTarget::Lock { name } => {
             let name = match resolve_paused_lock(&state, &name) {
                 Ok(n) => n,
                 Err(msg) => return Response::error(ErrorKind::WrongState, msg),
             };
-            log(&format!(
-                "a person asked for the lock `{}`",
-                crate::job::safe_name(&name)
-            ));
-            let created = state.paused.add_lock(&name, record);
-            let id = state
-                .paused
+            let created = next.add_lock(&name, record);
+            let id = next
                 .locks
                 .get(&name)
                 .and_then(|l| l.last())
                 .map(|r| r.id.clone());
-            (created, id)
+            let done = format!(
+                "a person asked for the lock `{}`",
+                crate::job::safe_name(&name)
+            );
+            (created, id, done)
         }
     };
-    state.save_pause();
+    if let Err(e) = next.write() {
+        log(&format!(
+            "fairq refused a pause that it could not save: {e:#}"
+        ));
+        return Response::error(
+            ErrorKind::Internal,
+            format!(
+                "fairq made no pause request, because it could not save it: {e:#}\n\
+                 A pause that is not on the disk goes away with the coordinator. Nothing \
+                 changed: each request that stood before still stands."
+            ),
+        );
+    }
+    state.paused = next;
+    log(&done);
 
     let receipt = id.map(|pause_id| crate::proto::PauseReceipt {
         pause_id,
         created,
         until,
     });
-    let answer = state.pause_state(issuer.as_deref(), receipt, None);
+    let answer = state.pause_state(issuer.as_deref(), receipt, None, None);
     drop(state);
     // Wake the scheduler, so the jobs of the queue get the new reason at once.
     coord.notify();
@@ -2551,7 +2571,7 @@ fn handle_resume(
 
     if pause_id.is_none() && !all {
         if standing.is_empty() {
-            return state.pause_state(reader.as_deref(), None, Some(Vec::new()));
+            return state.pause_state(reader.as_deref(), None, Some(Vec::new()), None);
         }
         let views = crate::pause::views(&standing, reader.as_deref());
         let mut lines = match &lock_name {
@@ -2600,9 +2620,9 @@ fn handle_resume(
             }
         }
     }
-    state.save_pause();
+    let not_saved = state.save_pause();
 
-    let answer = state.pause_state(reader.as_deref(), None, Some(resumed));
+    let answer = state.pause_state(reader.as_deref(), None, Some(resumed), not_saved);
     drop(state);
     coord.notify();
     answer
@@ -3484,13 +3504,20 @@ fn idle_watch(coord: Arc<Coordinator>, socket: std::path::PathBuf) {
     }
 }
 
-/// Writes one line to the log file of the coordinator.
-///
-/// The coordinator writes its stdout to that file, so `println` is sufficient.
+/// Writes one line to the log file of the coordinator, which is its stdout. A write that fails
+/// loses the line and ends nothing: `println!` panics then, also under the queue's lock (#166).
 pub fn log(message: &str) {
-    println!("[{}] {message}", sys::now_secs());
     use std::io::Write as _;
-    std::io::stdout().flush().ok();
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "[{}] {message}", sys::now_secs());
+    let _ = out.flush();
+}
+
+/// Writes one line to stderr, which is the log file of a supervisor, with no time before it. A
+/// write that fails loses the line and stops nothing, as in `log` (#166).
+pub fn say(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 #[cfg(test)]

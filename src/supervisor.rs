@@ -18,6 +18,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-18: a debug build can hold a first attempt before its process, for the rows of issue #360.
 // Modified by the local-resource-coordinator fork, 2026-12-20: the debug-only switch before kill_what_the_job_left's check holds it until a file is there, for at most 60 s, in place of a pause (issue #357).
 // Modified by the local-resource-coordinator fork, 2026-12-22: a debug-only switch holds stop_process_group at the last check of its TERM grace until a file is there, for at most 60 s, for the tests (issue #215).
+// Modified by the local-resource-coordinator fork, 2026-12-23: the lines for stderr go through daemon::say, log_without_panic is gone, since daemon::log ignores a failed write, and a write of the output that failed is named in the record (issue #166).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -28,7 +29,7 @@
 //! job a process group. The command `fairq kill` can then signal every process
 //! of the job with one call, and no process of the job can avoid the signal.
 
-use crate::daemon::{log, Coordinator};
+use crate::daemon::{log, say, Coordinator};
 use crate::job::{self, JobState, JobStatus, Usage};
 use crate::paths;
 use crate::sys;
@@ -271,7 +272,7 @@ pub fn reap(coord: Arc<Coordinator>, id: uuid::Uuid, pid: i32) {
             // A fault here must not leave the job active with its claim: end the coordinator, so
             // the next recovery fails the job and stops what it left.
             Err(_) => {
-                log_without_panic(&format!(
+                log(&format!(
                     "job {id}: a fault in fairq ended reap's signal step; the coordinator stops \
                      now, and the next coordinator's recovery fails the job and stops what it left"
                 ));
@@ -300,7 +301,7 @@ pub fn reap(coord: Arc<Coordinator>, id: uuid::Uuid, pid: i32) {
                 job.status.blocked_reason = None;
                 let status = job.status.clone();
                 job::write_status(&dir, &status).ok();
-                log_without_panic(&format!("the supervisor of the job {id} left no result"));
+                log(&format!("the supervisor of the job {id} left no result"));
 
                 // The supervisor of this job stopped before it could run the
                 // hook, so the coordinator runs it. The claim file stops a
@@ -308,7 +309,7 @@ pub fn reap(coord: Arc<Coordinator>, id: uuid::Uuid, pid: i32) {
                 crate::hook::fire_detached(&dir, &status);
                 state.publish_changes();
             }
-            Some(job) => log_without_panic(&format!(
+            Some(job) => log(&format!(
                 "job {id} is {} once reap's signal step ended, so reap leaves its record alone",
                 job.status.state.as_str()
             )),
@@ -343,15 +344,6 @@ fn persist_legacy_requeue(dir: &std::path::Path, status: &mut JobStatus) {
 /// of fairq**, and a release build does not read it.
 #[cfg(debug_assertions)]
 const PANIC_IN_SIGNAL_STEP: &str = "FAIRQ_TEST_PANIC_IN_REAP_SIGNAL_STEP";
-
-/// Writes a line as `daemon::log` does, but ignores a failed write: println! panics then, and
-/// these lines run where a panic would skip the exit or poison the state lock.
-pub(crate) fn log_without_panic(message: &str) {
-    use std::io::Write as _;
-    let mut out = std::io::stdout();
-    let _ = writeln!(out, "[{}] {message}", sys::now_secs());
-    let _ = out.flush();
-}
 
 /// Waits until a process stops, for a process that is not a child.
 ///
@@ -677,7 +669,7 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
                  `fairq rerun {id}`. Run `fairq config show` for the complete message."
             );
             log(&message);
-            eprintln!("{message}");
+            say(&message);
             config_fault = Some(message);
             crate::config::Config::default()
         }
@@ -690,7 +682,7 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
         Err(e) => {
             let message = format!("{e}. This job uses the default limit.");
             log(&message);
-            eprintln!("fairq: {message}");
+            say(&format!("fairq: {message}"));
             crate::config::Config::default()
                 .log_max_bytes()
                 .ok()
@@ -721,8 +713,11 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
 
     let out_len = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let err_len = std::fs::metadata(&err_path).map(|m| m.len()).unwrap_or(0);
-    let out_cap = crate::logcap::CapWriter::new(&out_path, stdout, out_len, log_limit);
-    let err_cap = crate::logcap::CapWriter::new(&err_path, stderr, err_len, log_limit);
+    let (fault_tx, faults) = std::sync::mpsc::channel::<String>();
+    let out_cap = crate::logcap::CapWriter::new(&out_path, stdout, out_len, log_limit)
+        .telling("stdout.log", fault_tx.clone());
+    let err_cap = crate::logcap::CapWriter::new(&err_path, stderr, err_len, log_limit)
+        .telling("stderr.log", fault_tx);
 
     // The environment of THIS attempt. fairq changes no claim, so the environment
     // of the specification is the environment of every attempt.
@@ -872,7 +867,7 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
             // in a value, and a name that is not a program have nothing to
             // do with PATH.
             let message = spawn_fault_message(&spec.command[0], &e);
-            eprintln!("{message}");
+            say(&message);
             status.state = JobState::Failed;
             status.finished_at = Some(sys::now_secs());
             // Use the error field. A job that failed waits for nothing, so this
@@ -1112,6 +1107,18 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     status.signal = signal;
     status.finished_at = Some(sys::now_secs());
     status.usage = usage;
+    // A write of the output failed. The record says so: the line in `supervisor.log` can be
+    // lost the same way, and a record with no mark calls a cut file whole (#166).
+    let unsaved: Vec<String> = faults.try_iter().collect();
+    if !unsaved.is_empty() {
+        let note = format!(
+            "fairq could not save all the output of this job, so a log file is not complete. \
+             The fault was in {}. Start the job again if you need the full output.",
+            unsaved.join("; ")
+        );
+        add_fault(&mut status.error, note);
+        drops.incomplete = true;
+    }
     // Say what fairq removed from the output. `fairq status` and `fairq logs` read
     // this value, so a reader never takes a part of the output for the whole.
     status.logs_dropped = drops.any().then_some(drops);

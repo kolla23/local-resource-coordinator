@@ -2,6 +2,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-01: the tail file is set to 0600 when it exists (issue #56).
 // Modified by the local-resource-coordinator fork, 2026-11-02: the tail file is opened with O_NOFOLLOW (issue #88).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-23: the line about a write fault goes through daemon::say, so a failed print does not end the copy, and the fault goes to the supervisor for the record of the job (issue #166).
 //! This module holds the limit on the output of one stream of one job.
 //!
 //! A job wrote 386MB of standard output in a review, and nothing stopped it.
@@ -133,6 +134,8 @@ pub struct CapWriter {
     /// A job must never fail because of this module. A disk that refuses a
     /// write is a fault of the machine, and the job continues.
     fault: Option<String>,
+    /// Where that fault goes too, so that the record of the job can name it.
+    faults: Option<(&'static str, std::sync::mpsc::Sender<String>)>,
 }
 
 impl CapWriter {
@@ -152,7 +155,15 @@ impl CapWriter {
             overflowing: false,
             tail_path: tail_path(path),
             fault: None,
+            faults: None,
         }
+    }
+
+    /// Sends the first write fault of this writer to `faults` too. The supervisor puts it in the
+    /// record of the job: the line in `supervisor.log` can be lost as the output was (#166).
+    pub fn telling(mut self, file: &'static str, faults: std::sync::mpsc::Sender<String>) -> Self {
+        self.faults = Some((file, faults));
+        self
     }
 
     /// Writes one part of the output.
@@ -381,7 +392,12 @@ impl CapWriter {
             return;
         }
         self.fault = Some(message.to_string());
-        eprintln!("fairq: {message}. The job continues, and its output is not complete.");
+        if let Some((file, faults)) = &self.faults {
+            faults.send(format!("{file}: {message}")).ok();
+        }
+        crate::daemon::say(&format!(
+            "fairq: {message}. The job continues, and its output is not complete."
+        ));
     }
 }
 

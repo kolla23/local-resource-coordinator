@@ -1,4 +1,5 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-24: a pause file that cannot be deleted is an error of the write (issue #166).
 //! This module holds what a person paused, and it keeps that on the disk.
 //!
 //! # Why the state is a file, and not a value in the coordinator
@@ -427,8 +428,12 @@ impl Paused {
     pub fn write(&self) -> Result<()> {
         let path = path()?;
         if self.is_empty() {
-            std::fs::remove_file(&path).ok();
-            return Ok(());
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(e).with_context(|| format!("deleting {}", path.display()))
+                }
+                _ => Ok(()),
+            };
         }
         paths::ensure_dir(&paths::runtime_dir()?, 0o700)?;
         let bytes = serde_json::to_vec_pretty(self).context("writing the pause record")?;

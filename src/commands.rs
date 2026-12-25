@@ -41,6 +41,8 @@
 // Modified by the local-resource-coordinator fork, 2026-12-19: a wait says that the coordinator stopped only once a coordinator answered its command (issue #274).
 // Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of one job's id that another record carries, as a name or as its pipeline, is left to a coordinator, and an empty value is refused (issue #271).
 // Modified by the local-resource-coordinator fork, 2026-12-21: with no coordinator, fairq wait --next keeps the id that the disk gave for the start of an id, and reads the other records at its first look only (issue #382).
+// Modified by the local-resource-coordinator fork, 2026-12-23: the notices for a log file that is not complete name both causes, an output that did not close and a write that failed (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-24: fairq resume and fairq abort say when the pause record was not saved, and give the code 1 (issue #166).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -1441,13 +1443,16 @@ fn dropped_notice(status: &JobStatus, stream: &str) -> Option<String> {
     };
 
     if dropped.incomplete {
-        if !text.is_empty() {
-            text.push(' ');
+        // With no count above it, the sentence names none: a write that failed has none (#166).
+        if text.is_empty() {
+            text.push_str("... This file can be missing a part of the output: ");
+        } else {
+            text.push_str(" ... This file can be missing more than the count above: ");
         }
         text.push_str(
-            "... The output of this job did not close, so this file can be missing more \
-             than the count above. A process of the job kept the output open after the job \
-             stopped.",
+            "the output of this job did not close after the job stopped, or fairq could not \
+             write a part of it. `fairq status` says which only when the last attempt of the job \
+             met it.",
         );
     }
     Some(text)
@@ -1643,8 +1648,9 @@ fn print_status(s: &JobStatus, show_env: bool) -> Result<()> {
         if d.incomplete {
             println!("output:    a log file of this job is not complete.");
             println!(
-                "           The output did not close after the job stopped, so fairq could \
-                 not count what went. Start the job again if you need the full output."
+                "           The output did not close after the job stopped, or fairq could not \
+                 write a part of it, so fairq could not count what went. Start the job again if \
+                 you need the full output."
             );
         }
     }
@@ -3416,8 +3422,9 @@ pub fn abort(args: cli::AbortArgs) -> Result<i32> {
         })
         .context(
             "the connection to the coordinator ended during the abort.\n\
-             The pause and every cancel that fairq made are on the disk, so no job starts \
-             and no cancelled job comes back. Run `fairq abort` again for the rest.",
+             Every cancel that fairq made is on the disk, so no cancelled job comes back. The \
+             pause is there too, unless fairq could not write it: `fairq pause` says what \
+             stands. Run `fairq abort` again for the rest.",
         )?;
     // response-fallback: report names the error
     let Response::Aborted {
@@ -3428,6 +3435,7 @@ pub fn abort(args: cli::AbortArgs) -> Result<i32> {
         continues,
         outside,
         pause,
+        pause_not_saved,
         pauses,
     } = response
     else {
@@ -3448,11 +3456,18 @@ pub fn abort(args: cli::AbortArgs) -> Result<i32> {
 
     // A job that fairq could not stop, or could not cancel, is work that can
     // still happen, so the code says that the reader must act.
-    let code = if not_stopped.is_empty() && not_cancelled.is_empty() {
+    let code = if not_stopped.is_empty() && not_cancelled.is_empty() && pause_not_saved.is_none() {
         0
     } else {
         1
     };
+    if let Some(why) = &pause_not_saved {
+        eprintln!(
+            "fairq: the queue is paused, but fairq could not save the pause: {why}\n\
+             The pause stands only while this coordinator operates. When fairq can write that \
+             file again, run `fairq pause queue`: it saves every request that stands."
+        );
+    }
 
     if args.json {
         println!(
@@ -3469,6 +3484,7 @@ pub fn abort(args: cli::AbortArgs) -> Result<i32> {
                 "pause_id": pause.as_ref().map(|r| &r.pause_id),
                 "created": pause.as_ref().map(|r| r.created),
                 "until": serde_json::Value::Null,
+                "pause_not_saved": pause_not_saved,
                 // The guarded command for the request of THIS abort. It
                 // speaks to the holder of the id, whatever the issuer state.
                 "resume_command": pause.as_ref().map(|_| &next),
@@ -5639,12 +5655,22 @@ pub fn resume(args: cli::ResumeArgs) -> Result<i32> {
         pauses,
         since,
         resumed: Some(resumed),
+        not_saved,
         ..
     } = response
     else {
         return report(response);
     };
     let picture = PausePicture::new(queue, pauses, since, locks);
+    if let Some(why) = &not_saved {
+        eprintln!(
+            "fairq: fairq could not save this change of the pause record: {why}\n\
+             It holds while this coordinator operates. A coordinator that starts later reads the \
+             earlier record, so a request that ended can stand again. Run the same command again \
+             when fairq can write that file."
+        );
+    }
+    let code = i32::from(not_saved.is_some());
 
     if json {
         let mut value = picture.json(false);
@@ -5661,8 +5687,9 @@ pub fn resume(args: cli::ResumeArgs) -> Result<i32> {
                 v
             })
             .collect::<Vec<_>>());
+        value["not_saved"] = serde_json::json!(not_saved);
         println!("{}", serde_json::to_string_pretty(&value)?);
-        return Ok(0);
+        return Ok(code);
     }
 
     // What the target does now, and the requests that still stand for it.
@@ -5748,7 +5775,7 @@ pub fn resume(args: cli::ResumeArgs) -> Result<i32> {
     for line in standing {
         println!("{line}");
     }
-    Ok(0)
+    Ok(code)
 }
 
 /// Writes what is paused now, with no change.
@@ -8088,6 +8115,10 @@ mod tests {
         });
         let notice = dropped_notice(&s, "stdout").expect("a file that is not complete says so");
         assert!(notice.contains("did not close"), "got: {notice}");
+        assert!(
+            !notice.contains("count above"),
+            "no count, so none is named: {notice}"
+        );
 
         // With a count as well, the reader gets both facts.
         s.logs_dropped = Some(LogsDropped {
@@ -8099,6 +8130,7 @@ mod tests {
         let notice = dropped_notice(&s, "stdout").unwrap();
         assert!(notice.contains("fairq removed"), "got: {notice}");
         assert!(notice.contains("did not close"), "got: {notice}");
+        assert!(notice.contains("count above"), "got: {notice}");
 
         // A file that is complete, with nothing removed, gives no notice.
         s.logs_dropped = None;
