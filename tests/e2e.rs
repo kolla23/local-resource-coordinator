@@ -34973,8 +34973,12 @@ fn a_coordinator_that_cannot_write_its_log_answers_and_runs_a_job() {
         h.state_of(&id) == "completed"
     });
     assert_eq!(h.coordinator_pid(), pid, "the same coordinator answers");
-    let size = std::fs::metadata(&log).unwrap().len();
-    assert_eq!(size, LOG_LIMIT, "no line of the log could be written");
+    // macOS tests the first write of a file opened for append against the offset 0, not against
+    // the end of the file, so the first line passes the limit there and the later ones do not.
+    let text = std::fs::read_to_string(&log).unwrap();
+    let passed = text[LOG_LIMIT as usize..].lines().count();
+    let expected = usize::from(cfg!(target_os = "macos"));
+    assert_eq!(passed, expected, "the lines written past the limit");
 
     // Once the log can be written again, each line that it gains is whole and the last is the
     // new one. How many earlier lines the buffer of stdout kept is the library's matter.
@@ -35187,9 +35191,9 @@ fn a_resume_and_an_abort_that_cannot_be_saved_take_effect_and_say_so() {
     assert!(kept.iter().all(|id| in_file(id)));
 }
 
-/// A job that waits behind a holder, while its `supervisor.log` is full to the limit that its
-/// supervisor inherits: that supervisor writes its records and not one line of its log.
-#[cfg(unix)]
+/// A job that waits behind a holder, while its `supervisor.log` is full to its supervisor's limit.
+/// Linux only: macOS lets the first line of a log pass the limit, and a supervisor writes one.
+#[cfg(target_os = "linux")]
 struct AJobWithAFullLog {
     h: Harness,
     id: String,
@@ -35197,7 +35201,7 @@ struct AJobWithAFullLog {
     ran: PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl AJobWithAFullLog {
     /// `command` gets the path of a file to make as `$0`. `{RAN}` in it is that path.
     fn new(name: &str, command: &[&str]) -> Self {
@@ -35246,7 +35250,7 @@ impl AJobWithAFullLog {
 /// A job whose program is gone at its start says so in its record, also when its supervisor
 /// cannot write its log (#166): a print that fails must not end the supervisor.
 #[test]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn a_supervisor_that_cannot_write_its_log_says_why_its_job_did_not_start() {
     use std::os::unix::fs::PermissionsExt;
     let program = std::env::temp_dir().join(format!("fairq-gone-{}", std::process::id()));
@@ -35266,7 +35270,7 @@ fn a_supervisor_that_cannot_write_its_log_says_why_its_job_did_not_start() {
 /// A job runs with the default values when its supervisor can read no config file, also when
 /// that supervisor cannot write its log (#166).
 #[test]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn a_supervisor_that_cannot_write_its_log_runs_its_job_without_a_config_file() {
     let job = AJobWithAFullLog::new("supnoconfig", &["sh", "-c", ": > {RAN}"]);
     job.h.write_config("this is no config [\n");
@@ -35284,7 +35288,7 @@ fn a_supervisor_that_cannot_write_its_log_runs_its_job_without_a_config_file() {
 /// A job runs with the default limit of its output when `[logs] max_bytes` is wrong at its
 /// start, also when its supervisor cannot write its log (#166).
 #[test]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn a_supervisor_that_cannot_write_its_log_runs_its_job_with_the_default_log_limit() {
     let job = AJobWithAFullLog::new("supnolimit", &["sh", "-c", ": > {RAN}"]);
     // A second job, whose supervisor can write its log, shows that this file reaches the fault.
@@ -35310,7 +35314,7 @@ fn a_supervisor_that_cannot_write_its_log_runs_its_job_with_the_default_log_limi
 /// A job continues when its output file is full and its supervisor cannot write its log (#166):
 /// the print about it must not end the copy, and the record says what that log could not.
 #[test]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn a_supervisor_that_cannot_write_its_log_lets_a_job_with_a_full_output_file_continue() {
     // 3 MB on stdout: the file of the output takes no more than the first `LOG_LIMIT` bytes.
     let script = "head -c 3000000 /dev/zero | tr '\\000' x; echo more; : > {RAN}";
