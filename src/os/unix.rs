@@ -343,6 +343,11 @@ pub fn group_members(pgid: i32) -> Option<Vec<i32>> {
     if pgid <= 0 {
         return None;
     }
+    // A test of fairq lists the members as macOS does; a release build has no switch.
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    if std::env::var_os(MEMBERS_BY_PS).is_some() {
+        return members_by_ps(pgid);
+    }
     #[cfg(target_os = "linux")]
     {
         let mut members = Vec::new();
@@ -369,22 +374,147 @@ pub fn group_members(pgid: i32) -> Option<Vec<i32>> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let result = std::process::Command::new("ps")
-            .args(["-A", "-o", "pid=,pgid="])
-            .output()
-            .ok()
-            .filter(|r| r.status.success())?;
-        let members = String::from_utf8_lossy(&result.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace().map(|f| f.parse::<i32>().ok());
-                match (fields.next()?, fields.next()?) {
-                    (Some(pid), Some(group)) if group == pgid => Some(pid),
-                    _ => None,
+        members_by_ps(pgid)
+    }
+}
+
+/// Makes `group_members` list with `ps` on Linux too, as macOS must. **This variable exists for
+/// the tests of fairq**, and a release build does not read it.
+#[cfg(all(target_os = "linux", debug_assertions))]
+const MEMBERS_BY_PS: &str = "FAIRQ_TEST_MEMBERS_BY_PS";
+
+/// The most time that fairq gives `ps` to list the processes (#164).
+#[cfg(any(not(target_os = "linux"), debug_assertions))]
+const PS_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The most bytes that fairq keeps of what `ps` writes: the list of about a million processes.
+#[cfg(any(not(target_os = "linux"), debug_assertions))]
+const PS_MOST_BYTES: usize = 16 << 20;
+
+/// Lists the pids in the process group `pgid` from the output of `ps`. `None` when `ps` did not
+/// end with success inside `PS_LIMIT` and `PS_MOST_BYTES`: a part of a list is no list (#164).
+#[cfg(any(not(target_os = "linux"), debug_assertions))]
+fn members_by_ps(pgid: i32) -> Option<Vec<i32>> {
+    let listed = output_within("ps", &["-A", "-o", "pid=,pgid="], PS_LIMIT, PS_MOST_BYTES)?;
+    let members = String::from_utf8_lossy(&listed)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(|f| f.parse::<i32>().ok());
+            match (fields.next()?, fields.next()?) {
+                (Some(pid), Some(group)) if group == pgid => Some(pid),
+                _ => None,
+            }
+        })
+        .collect();
+    Some(members)
+}
+
+/// Runs a program and gives what it wrote to its stdout. `None` when it did not start, or did
+/// not end with success. Past `limit` or `most` bytes, its group gets a KILL (#164).
+#[cfg(any(not(target_os = "linux"), debug_assertions))]
+fn output_within(
+    program: &str,
+    args: &[&str],
+    limit: std::time::Duration,
+    most: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        // A group of its own: the KILL at the limit reaches what is still in that group.
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + limit;
+    let mut out = child.stdout.take()?;
+    let mut watch = libc::pollfd {
+        fd: out.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let (mut bytes, mut buffer, mut closed) = (Vec::new(), [0u8; 8192], false);
+    // The limit ends this loop here, and `most` below, for a program that writes without end.
+    // `poll` waits for the read: a read alone waits for as long as the program keeps the pipe.
+    while !closed {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        match unsafe { libc::poll(&mut watch, 1, ms) } {
+            0 => continue,
+            -1 if last_error_was_a_signal() => continue,
+            -1 => break,
+            _ => match out.read(&mut buffer) {
+                Ok(0) => closed = true,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if bytes.len() > most {
+                        break;
+                    }
                 }
-            })
-            .collect();
-        Some(members)
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            },
+        }
+    }
+    let ended = match closed {
+        true => ended_by(&mut child, deadline),
+        false => None,
+    };
+    if ended.is_none() {
+        let pid = child.id() as i32;
+        // Only a child that this process has not collected keeps its pid and its group. One that
+        // the system collected (SIGCHLD ignored) gets no signal: its numbers can be another's.
+        if is_an_uncollected_child(pid) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+            // A program that cannot end is left after a second: it must not hold the caller.
+            ended_by(
+                &mut child,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+        }
+        return None;
+    }
+    ended.filter(|end| end.success()).map(|_| bytes)
+}
+
+/// Says whether the last system call ended because a signal came.
+#[cfg(any(not(target_os = "linux"), debug_assertions))]
+fn last_error_was_a_signal() -> bool {
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+}
+
+/// Says whether `pid` is a child of this process that it has not collected; it collects nothing.
+#[cfg(any(not(target_os = "linux"), debug_assertions))]
+fn is_an_uncollected_child(pid: i32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let look = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    (unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, look) }) == 0
+}
+
+/// Collects a child that ends before `deadline`, and gives how it ended.
+#[cfg(any(not(target_os = "linux"), debug_assertions))]
+fn ended_by(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(end)) => return Some(end),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -981,6 +1111,99 @@ pub fn terminal_size() -> Option<(usize, usize)> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    /// Says whether a process ended; one that ended and that nobody collected counts too.
+    #[cfg(any(not(target_os = "linux"), debug_assertions))]
+    fn gone(pid: i32) -> bool {
+        (unsafe { libc::kill(pid, 0) }) != 0 || process_is_zombie(pid)
+    }
+
+    // Unit tests: on Linux no fairq command runs `ps`, so no command reaches this function there
+    // with a program that floods, fails or keeps its pipe; the e2e row has the `ps` that hangs.
+    #[cfg(any(not(target_os = "linux"), debug_assertions))]
+    #[test]
+    fn output_within_gives_the_whole_output_of_a_program_that_ends() {
+        let limit = std::time::Duration::from_secs(30);
+        // More bytes than a pipe holds: a wait for the end before the read would have no end.
+        let zeros = ["-c", "head -c 300000 /dev/zero"];
+        let all = output_within("sh", &zeros, limit, 300_000);
+        assert_eq!(all.map(|bytes| bytes.len()), Some(300_000));
+        let cut = output_within("sh", &zeros, limit, 299_999);
+        assert_eq!(cut, None, "more bytes than the most is no answer");
+        let failed = output_within("sh", &["-c", "echo 1 2; exit 3"], limit, 300_000);
+        assert_eq!(
+            failed, None,
+            "the output of a program that failed is no answer"
+        );
+        assert_eq!(
+            output_within("fairq-no-such-program", &[], limit, 300_000),
+            None
+        );
+    }
+
+    #[cfg(any(not(target_os = "linux"), debug_assertions))]
+    #[test]
+    fn output_within_ends_a_program_that_does_not_end() {
+        let dir = crate::testutil::temp_dir().join(format!("fairq-within-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Writes 3 MB where the most is 1 MiB. A pipe holds less than the rest, so the program
+        // that the most ends never makes its second file. It starts nothing that could fail first.
+        let flood = r#"echo $$ > "$0"; i=0
+            while [ $i -lt 3000 ]; do printf %01000d 0; i=$((i+1)); done
+            : > "$0.all"; exec sleep 600"#;
+        // The first keeps running and keeps its pipe. The second ends, and what it started keeps
+        // the pipe. The third closes its pipe and keeps running.
+        for (name, script, most) in [
+            (
+                "hangs",
+                r#"echo $$ > "$0"; echo a part; exec sleep 600"#,
+                usize::MAX,
+            ),
+            (
+                "child",
+                r#"sleep 600 & echo $! > "$0"; echo all"#,
+                usize::MAX,
+            ),
+            (
+                "closes",
+                r#"echo a part; exec > /dev/null; echo $$ > "$0"; exec sleep 600"#,
+                usize::MAX,
+            ),
+            ("floods", flood, 1 << 20),
+        ] {
+            let file = dir.join(name);
+            // A machine under load can need more than 2 s to start `sh`: then the row asks again.
+            let mut limits = [2, 30].map(std::time::Duration::from_secs).into_iter();
+            let (got, pid) = loop {
+                let limit = limits
+                    .next()
+                    .unwrap_or_else(|| panic!("{name}: not at its state in 30 s"));
+                // The pid of an earlier try would show this one at its state.
+                std::fs::remove_file(&file).ok();
+                let asked = std::time::Instant::now();
+                let got = output_within("sh", &["-c", script, file.to_str().unwrap()], limit, most);
+                // An answer as late as the limit does not show that `most` ended the flood.
+                let by_most = asked.elapsed() < limit;
+                let pid = std::fs::read_to_string(&file).ok();
+                if let Some(pid) = pid.and_then(|text| text.trim().parse::<i32>().ok()) {
+                    if name != "floods" || by_most {
+                        break (got, pid);
+                    }
+                }
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !gone(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(got, None, "{name}: a part of the output is no answer");
+            assert!(gone(pid), "{name}: the process {pid} got the KILL");
+        }
+        assert!(
+            !dir.join("floods.all").exists(),
+            "the most bytes ended the program that floods"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     // A unit test: making a pid namespace that sees its parent's /proc needs a user namespace,
     // which a test machine may refuse, and no fairq command shows the recorded value's source.
