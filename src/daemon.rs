@@ -995,6 +995,7 @@ impl State {
         reader: Option<&[crate::job::Ancestor]>,
         receipt: Option<crate::proto::PauseReceipt>,
         resumed: Option<Vec<crate::pause::PauseView>>,
+        not_saved: Option<String>,
     ) -> Response {
         Response::PauseState {
             queue: crate::pause::for_an_earlier_cli(&self.paused.queue),
@@ -1003,7 +1004,7 @@ impl State {
             since: self.paused.since(),
             receipt,
             resumed,
-            not_saved: None,
+            not_saved,
         }
     }
 
@@ -2302,7 +2303,7 @@ fn handle(coord: &Arc<Coordinator>, request: Request, peer: Option<i32>) -> Resp
         Request::PauseState => {
             let reader = issuer_chain(coord, peer);
             let state = coord.state.lock().unwrap();
-            state.pause_state(reader.as_deref(), None, None)
+            state.pause_state(reader.as_deref(), None, None, None)
         }
         Request::Abort {
             scope,
@@ -2504,7 +2505,7 @@ fn handle_pause(
         created,
         until,
     });
-    let answer = state.pause_state(issuer.as_deref(), receipt, None);
+    let answer = state.pause_state(issuer.as_deref(), receipt, None, None);
     drop(state);
     // Wake the scheduler, so the jobs of the queue get the new reason at once.
     coord.notify();
@@ -2570,7 +2571,7 @@ fn handle_resume(
 
     if pause_id.is_none() && !all {
         if standing.is_empty() {
-            return state.pause_state(reader.as_deref(), None, Some(Vec::new()));
+            return state.pause_state(reader.as_deref(), None, Some(Vec::new()), None);
         }
         let views = crate::pause::views(&standing, reader.as_deref());
         let mut lines = match &lock_name {
@@ -2619,12 +2620,9 @@ fn handle_resume(
             }
         }
     }
-    let why = state.save_pause();
+    let not_saved = state.save_pause();
 
-    let mut answer = state.pause_state(reader.as_deref(), None, Some(resumed));
-    if let Response::PauseState { not_saved, .. } = &mut answer {
-        *not_saved = why;
-    }
+    let answer = state.pause_state(reader.as_deref(), None, Some(resumed), not_saved);
     drop(state);
     coord.notify();
     answer

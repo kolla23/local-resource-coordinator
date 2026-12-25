@@ -35153,7 +35153,7 @@ fn a_resume_and_an_abort_that_cannot_be_saved_take_effect_and_say_so() {
     assert_eq!(page["resumed"][0]["pause_id"], two.as_str(), "{page}");
     let why = page["not_saved"].as_str().unwrap_or_default();
     assert!(why.contains("File too large"), "{page}");
-    assert_eq!(standing(), [three.clone()]);
+    assert_eq!(standing(), std::slice::from_ref(&three));
     assert!(
         in_file(&one) && in_file(&two),
         "the file is the earlier one"
