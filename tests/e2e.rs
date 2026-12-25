@@ -34956,6 +34956,17 @@ fn set_the_file_size_limit(pid: i32, soft: Option<libc::rlim_t>) -> libc::rlimit
     old
 }
 
+/// Checks that a log took no line once `fill_to_the_limit` filled it, or on macOS exactly one.
+#[cfg(unix)]
+fn the_full_log_took_no_line(log: &Path) {
+    // macOS tests the first write of a file opened for append against the offset 0, not against
+    // the end of the file, so the first line passes the limit there and the later ones do not.
+    let expected = usize::from(cfg!(target_os = "macos"));
+    let text = std::fs::read_to_string(log).unwrap();
+    let passed = text[LOG_LIMIT as usize..].lines().count();
+    assert_eq!(passed, expected, "the lines that the full log took");
+}
+
 /// A coordinator that cannot add a line to its log starts, answers and runs a job (#166): a
 /// print that fails must not end it. Its log is full to the limit before it starts.
 #[test]
@@ -34973,12 +34984,7 @@ fn a_coordinator_that_cannot_write_its_log_answers_and_runs_a_job() {
         h.state_of(&id) == "completed"
     });
     assert_eq!(h.coordinator_pid(), pid, "the same coordinator answers");
-    // macOS tests the first write of a file opened for append against the offset 0, not against
-    // the end of the file, so the first line passes the limit there and the later ones do not.
-    let text = std::fs::read_to_string(&log).unwrap();
-    let passed = text[LOG_LIMIT as usize..].lines().count();
-    let expected = usize::from(cfg!(target_os = "macos"));
-    assert_eq!(passed, expected, "the lines written past the limit");
+    the_full_log_took_no_line(&log);
 
     // Once the log can be written again, each line that it gains is whole and the last is the
     // new one. How many earlier lines the buffer of stdout kept is the library's matter.
@@ -35191,9 +35197,9 @@ fn a_resume_and_an_abort_that_cannot_be_saved_take_effect_and_say_so() {
     assert!(kept.iter().all(|id| in_file(id)));
 }
 
-/// A job that waits behind a holder, while its `supervisor.log` is full to its supervisor's limit.
-/// Linux only: macOS lets the first line of a log pass the limit, and a supervisor writes one.
-#[cfg(target_os = "linux")]
+/// A job that waits behind a holder, while its `supervisor.log` is full to the limit that its
+/// supervisor inherits: that supervisor writes its records and cannot add to its log.
+#[cfg(unix)]
 struct AJobWithAFullLog {
     h: Harness,
     id: String,
@@ -35201,7 +35207,7 @@ struct AJobWithAFullLog {
     ran: PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl AJobWithAFullLog {
     /// `command` gets the path of a file to make as `$0`. `{RAN}` in it is that path.
     fn new(name: &str, command: &[&str]) -> Self {
@@ -35227,6 +35233,14 @@ impl AJobWithAFullLog {
         Self { h, id, gate, ran }
     }
 
+    /// Plants a wrong `[logs] max_bytes`. The supervisor says so in two writes at its start, and
+    /// the first takes the one line that macOS lets pass, so each later print fails there too.
+    fn with_a_wrong_log_limit(self) -> Self {
+        self.h
+            .write_config(&format!("{ABORT_CONFIG}[logs]\nmax_bytes = \"5\"\n"));
+        self
+    }
+
     /// Lets the holder end, waits for the end of the job, and gives its record, read from the
     /// disk: a fairq command can refuse the config file that a row planted.
     fn ended(&self) -> serde_json::Value {
@@ -35237,12 +35251,7 @@ impl AJobWithAFullLog {
                 .map(str::to_string);
             matches!(state.as_deref(), Some("completed" | "failed" | "killed"))
         });
-        let log = self.h.job_dir(&self.id).join("supervisor.log");
-        let size = std::fs::metadata(log).unwrap().len();
-        assert_eq!(
-            size, LOG_LIMIT,
-            "no line of the supervisor's log could be written"
-        );
+        the_full_log_took_no_line(&self.h.job_dir(&self.id).join("supervisor.log"));
         self.h.record(&self.id)
     }
 }
@@ -35250,15 +35259,17 @@ impl AJobWithAFullLog {
 /// A job whose program is gone at its start says so in its record, also when its supervisor
 /// cannot write its log (#166): a print that fails must not end the supervisor.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn a_supervisor_that_cannot_write_its_log_says_why_its_job_did_not_start() {
     use std::os::unix::fs::PermissionsExt;
     let program = std::env::temp_dir().join(format!("fairq-gone-{}", std::process::id()));
     std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let job = AJobWithAFullLog::new("supnospawn", &[program.to_str().unwrap()]);
+    let job =
+        AJobWithAFullLog::new("supnospawn", &[program.to_str().unwrap()]).with_a_wrong_log_limit();
     std::fs::remove_file(&program).unwrap();
     let record = job.ended();
+    job.h.write_config(ABORT_CONFIG);
     let error = record["error"].as_str().unwrap_or_default();
     assert_eq!(record["state"], "failed", "{record}");
     assert!(
@@ -35270,7 +35281,7 @@ fn a_supervisor_that_cannot_write_its_log_says_why_its_job_did_not_start() {
 /// A job runs with the default values when its supervisor can read no config file, also when
 /// that supervisor cannot write its log (#166).
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn a_supervisor_that_cannot_write_its_log_runs_its_job_without_a_config_file() {
     let job = AJobWithAFullLog::new("supnoconfig", &["sh", "-c", ": > {RAN}"]);
     job.h.write_config("this is no config [\n");
@@ -35288,15 +35299,14 @@ fn a_supervisor_that_cannot_write_its_log_runs_its_job_without_a_config_file() {
 /// A job runs with the default limit of its output when `[logs] max_bytes` is wrong at its
 /// start, also when its supervisor cannot write its log (#166).
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn a_supervisor_that_cannot_write_its_log_runs_its_job_with_the_default_log_limit() {
     let job = AJobWithAFullLog::new("supnolimit", &["sh", "-c", ": > {RAN}"]);
     // A second job, whose supervisor can write its log, shows that this file reaches the fault.
     let control = job
         .h
         .submit(&["submit", "--cpu", "1", "--mem", "64MB", "--", "true"]);
-    job.h
-        .write_config(&format!("{ABORT_CONFIG}[logs]\nmax_bytes = \"5\"\n"));
+    let job = job.with_a_wrong_log_limit();
     let record = job.ended();
     Harness::poll_until("the second job ends", Duration::from_secs(60), || {
         job.h.record(&control)["state"] == "completed"
@@ -35314,12 +35324,13 @@ fn a_supervisor_that_cannot_write_its_log_runs_its_job_with_the_default_log_limi
 /// A job continues when its output file is full and its supervisor cannot write its log (#166):
 /// the print about it must not end the copy, and the record says what that log could not.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn a_supervisor_that_cannot_write_its_log_lets_a_job_with_a_full_output_file_continue() {
     // 3 MB on stdout: the file of the output takes no more than the first `LOG_LIMIT` bytes.
     let script = "head -c 3000000 /dev/zero | tr '\\000' x; echo more; : > {RAN}";
-    let job = AJobWithAFullLog::new("supfullout", &["sh", "-c", script]);
+    let job = AJobWithAFullLog::new("supfullout", &["sh", "-c", script]).with_a_wrong_log_limit();
     let record = job.ended();
+    job.h.write_config(ABORT_CONFIG);
     let kept = std::fs::metadata(job.h.job_dir(&job.id).join("stdout.log")).unwrap();
     // Not `==`: a system may refuse the whole write that crosses the limit, and not take a part.
     assert!(kept.len() <= LOG_LIMIT, "the write of the output failed");
