@@ -35284,7 +35284,8 @@ fn a_supervisor_that_cannot_write_its_log_says_why_its_job_did_not_start() {
 #[cfg(unix)]
 fn a_supervisor_that_cannot_write_its_log_runs_its_job_without_a_config_file() {
     let job = AJobWithAFullLog::new("supnoconfig", &["sh", "-c", ": > {RAN}"]);
-    job.h.write_config("this is no config [\n");
+    // Bytes that are no text give a message of one line, and `ended` counts the lines of the log.
+    std::fs::write(job.h.root.join("cfg/fairq.toml"), b"\xff\n").unwrap();
     let record = job.ended();
     job.h.write_config(ABORT_CONFIG);
     let error = record["error"].as_str().unwrap_or_default();
