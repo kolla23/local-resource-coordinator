@@ -1147,8 +1147,10 @@ mod tests {
         let dir = crate::testutil::temp_dir().join(format!("fairq-within-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Writes 3 MB where the most is 1 MiB. A pipe holds less than the rest, so the program
-        // that the most ends never makes its second file.
-        let flood = r#"echo $$ > "$0"; head -c 3000000 /dev/zero; : > "$0.all"; exec sleep 600"#;
+        // that the most ends never makes its second file. It starts nothing that could fail first.
+        let flood = r#"echo $$ > "$0"; i=0
+            while [ $i -lt 3000 ]; do printf %01000d 0; i=$((i+1)); done
+            : > "$0.all"; exec sleep 600"#;
         // The first keeps running and keeps its pipe. The second ends, and what it started keeps
         // the pipe. The third closes its pipe and keeps running.
         for (name, script, most) in [
@@ -1176,6 +1178,8 @@ mod tests {
                 let limit = limits
                     .next()
                     .unwrap_or_else(|| panic!("{name}: not at its state in 30 s"));
+                // The pid of an earlier try would show this one at its state.
+                std::fs::remove_file(&file).ok();
                 let asked = std::time::Instant::now();
                 let got = output_within("sh", &["-c", script, file.to_str().unwrap()], limit, most);
                 // An answer as late as the limit does not show that `most` ended the flood.
