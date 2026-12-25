@@ -1164,7 +1164,7 @@ mod tests {
             ),
             (
                 "closes",
-                r#"echo $$ > "$0"; echo a part; exec > /dev/null; exec sleep 600"#,
+                r#"echo a part; exec > /dev/null; echo $$ > "$0"; exec sleep 600"#,
                 usize::MAX,
             ),
             ("floods", flood, 1 << 20),
@@ -1175,11 +1175,16 @@ mod tests {
             let (got, pid) = loop {
                 let limit = limits
                     .next()
-                    .unwrap_or_else(|| panic!("{name}: no pid in 30 s"));
+                    .unwrap_or_else(|| panic!("{name}: not at its state in 30 s"));
+                let asked = std::time::Instant::now();
                 let got = output_within("sh", &["-c", script, file.to_str().unwrap()], limit, most);
+                // An answer as late as the limit does not show that `most` ended the flood.
+                let by_most = asked.elapsed() < limit;
                 let pid = std::fs::read_to_string(&file).ok();
                 if let Some(pid) = pid.and_then(|text| text.trim().parse::<i32>().ok()) {
-                    break (got, pid);
+                    if name != "floods" || by_most {
+                        break (got, pid);
+                    }
                 }
             };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
