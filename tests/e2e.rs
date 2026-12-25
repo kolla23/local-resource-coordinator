@@ -35061,6 +35061,132 @@ fn a_record_that_cannot_be_written_leaves_no_temporary_file() {
     assert_eq!(h.state_of(&id), "cancelled");
 }
 
+/// `fairq pause` refuses, and keeps no request, when the coordinator cannot save it: a pause that
+/// is not on the disk goes away with the coordinator, and jobs start.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pause_that_cannot_be_saved_is_refused_and_leaves_no_request() {
+    let h = Harness::new("pausenosave", ABORT_CONFIG);
+    let pid = a_coordinator_under_the_file_size_limit(&h);
+    let file = h.root.join("state/fairq/run/paused.json");
+    let refused = |args: &[&str]| {
+        let old = set_the_file_size_limit(pid, Some(0));
+        let out = h.fairq(args);
+        set_the_file_size_limit(pid, Some(old.rlim_cur));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(1)
+                && out.stdout.is_empty()
+                && said.contains("fairq made no pause request")
+                && said.contains(".paused.json.tmp.")
+                && said.contains("File too large"),
+            "{args:?} must be refused: {out:?}"
+        );
+    };
+    let state =
+        || -> serde_json::Value { serde_json::from_str(&h.ok(&["pause", "--json"])).unwrap() };
+
+    refused(&["pause", "queue"]);
+    refused(&["pause", "lock", "gpu0"]);
+    assert!(!file.exists(), "nothing is paused on the disk");
+    let now = state();
+    assert_eq!(now["paused"], false, "{now}");
+    assert_eq!(now["locks"], serde_json::json!([]), "{now}");
+    let id = h.submit(&["submit", "--lock", "gpu0", "--", "true"]);
+    h.until(
+        "the queue and the lock run",
+        Duration::from_secs(30),
+        || h.state_of(&id) == "completed",
+    );
+
+    // A request that stood before the refusal still stands, in the file and in the answer.
+    h.ok(&["pause", "queue", "--reason", "the first"]);
+    let before = std::fs::read_to_string(&file).unwrap();
+    refused(&["pause", "queue", "--reason", "the second"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    let now = state();
+    assert_eq!(now["pauses"].as_array().map(Vec::len), Some(1), "{now}");
+    assert_eq!(now["pauses"][0]["reason"], "the first", "{now}");
+}
+
+/// `fairq resume` and `fairq abort` take effect when the coordinator cannot save the pause
+/// record, and each says so and gives the code 1.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_resume_and_an_abort_that_cannot_be_saved_take_effect_and_say_so() {
+    let h = Harness::new("resumenosave", ABORT_CONFIG);
+    let pid = a_coordinator_under_the_file_size_limit(&h);
+    let file = h.root.join("state/fairq/run/paused.json");
+    let not_saved = |args: &[&str], words: &str| -> String {
+        let old = set_the_file_size_limit(pid, Some(0));
+        let out = h.fairq(args);
+        set_the_file_size_limit(pid, Some(old.rlim_cur));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(1) && said.contains(words) && said.contains("File too large"),
+            "{args:?} must say that it is not saved: {out:?}"
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let parsed = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+    let made = || -> String {
+        let receipt = parsed(&h.ok(&["pause", "queue", "--json"]));
+        receipt["pause_id"].as_str().unwrap().to_string()
+    };
+    let standing = || -> Vec<String> {
+        let now = parsed(&h.ok(&["pause", "--json"]));
+        let ids = now["pauses"].as_array().unwrap().iter();
+        ids.map(|p| p["pause_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let in_file = |id: &str| std::fs::read_to_string(&file).unwrap().contains(id);
+    const RESUME: &str = "fairq could not save this change of the pause record";
+    const ABORT: &str = "the queue is paused, but fairq could not save the pause";
+
+    let (one, two, three) = (made(), made(), made());
+    let said = not_saved(&["resume", "queue", "--pause", &one], RESUME);
+    assert!(said.contains(&format!("pause {one} is ended")), "{said}");
+    let page = parsed(&not_saved(
+        &["resume", "queue", "--pause", &two, "--json"],
+        RESUME,
+    ));
+    assert_eq!(page["resumed"][0]["pause_id"], two.as_str(), "{page}");
+    let why = page["not_saved"].as_str().unwrap_or_default();
+    assert!(why.contains("File too large"), "{page}");
+    assert_eq!(standing(), [three.clone()]);
+    assert!(
+        in_file(&one) && in_file(&two),
+        "the file is the earlier one"
+    );
+    // The same command again, once the file can be written, saves the change.
+    h.ok(&["resume", "queue", "--pause", &one]);
+    assert!(!in_file(&one) && !in_file(&two) && in_file(&three));
+
+    // The last request ends with a deletion of the file, which can fail as well.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let out = h.fairq(&["resume", "queue", "--all"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(1) && said.contains(RESUME),
+        "a deletion that fails: {out:?}"
+    );
+    assert_eq!(standing(), Vec::<String>::new());
+    std::fs::remove_dir(&file).unwrap();
+
+    let said = not_saved(&["abort", "--all"], ABORT);
+    assert!(said.contains("The queue is paused"), "{said}");
+    let page = parsed(&not_saved(&["abort", "--all", "--json"], ABORT));
+    let why = page["pause_not_saved"].as_str().unwrap_or_default();
+    assert!(why.contains("File too large"), "{page}");
+    let kept = standing();
+    assert_eq!(kept.len(), 2, "each abort holds the queue: {kept:?}");
+    assert!(!file.exists(), "no pause is on the disk");
+    // The next pause that can be saved saves the requests of the aborts too.
+    made();
+    assert!(kept.iter().all(|id| in_file(id)));
+}
+
 /// A job that waits behind a holder, while its `supervisor.log` is full to the limit that its
 /// supervisor inherits: that supervisor writes its records and not one line of its log.
 #[cfg(unix)]
