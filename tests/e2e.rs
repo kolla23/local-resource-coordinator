@@ -88,6 +88,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-22: the rows of recovery's TERM wait take no clock across a coordinator's start: two hold the end of the grace until they make a file, two begin their clock at an event after the start; the gap row starts its coordinator before its reader (issues #215, #384).
 // Modified by the local-resource-coordinator fork, 2026-12-22: a row counts the wait calls that a coordinator's starting thread makes from its socket until its first connection has its thread (issue #391).
 // Modified by the local-resource-coordinator fork, 2026-12-23: rows for a coordinator and a supervisor that cannot write their log (issue #166), and for a record whose write leaves no temporary file (issue #195).
+// Modified by the local-resource-coordinator fork, 2026-12-25: a row for a ps that lists the processes and does not end (issue #164).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -34885,7 +34886,8 @@ fn a_name_that_starts_another_id_is_not_read_as_that_id_with_no_coordinator() {
 }
 
 // ---------------------------------------------------------------------------
-// A log that cannot be written (#166), a record that cannot be written (#195)
+// A log that cannot be written (#166), a record that cannot be written (#195), a `ps` that does
+// not end (#164)
 // ---------------------------------------------------------------------------
 
 /// The file size limit of the rows below: every record of a test fits under it.
@@ -35386,5 +35388,63 @@ fn a_job_whose_output_cannot_be_saved_says_so_in_its_record() {
                 && !said.contains("A process of the job kept"),
             "a reader learns that a file is not complete, and no cause that did not happen: {said}"
         );
+    }
+}
+
+/// A `ps` that lists the processes and then does not end: the member scan ends it at its limit
+/// and leaves the group alone, so recovery fails the job and the coordinator serves (#164).
+#[test]
+#[cfg(unix)]
+fn recovery_leaves_a_group_alone_when_ps_does_not_end() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::with_default_config("psnoend");
+    // Linux lists the members from /proc; a debug build lists them as macOS does on request.
+    #[cfg(target_os = "linux")]
+    {
+        if !cfg!(debug_assertions) {
+            eprintln!("skipped: a release build has no test switch to list the members with ps");
+            return;
+        }
+        h.extra_env
+            .push(("FAIRQ_TEST_MEMBERS_BY_PS".into(), "1".into()));
+    }
+    let (job, leftover) = h.unheld_leftover_job();
+    h.kill_all_but(&job, &[leftover.0]);
+
+    // The coordinator that the next command starts finds this `ps` first.
+    let (bin, started) = (h.root.join("bin"), h.root.join("ps-started"));
+    let path = std::env::var("PATH").unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    // The real `ps` by its path: the script must not find itself by the name.
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("ps"))
+        .find(|ps| ps.is_file())
+        .expect("a ps on the PATH");
+    let script = format!(
+        "#!/bin/sh\necho $$ >> '{}'\n'{}' \"$@\"\nsleep 120 &\nwait\n",
+        started.display(),
+        real.display()
+    );
+    std::fs::write(bin.join("ps"), script).unwrap();
+    std::fs::set_permissions(bin.join("ps"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.extra_env
+        .push(("PATH".into(), format!("{}:{path}", bin.display())));
+
+    h.until("the job is failed", Duration::from_secs(60), || {
+        h.state_of(&job.id) == "failed"
+    });
+    let lines = h.refusal_lines();
+    assert!(
+        lines.len() == 1 && lines[0].ends_with(": fairq cannot list its members"),
+        "one refusal line, for a list that did not come: {lines:?}"
+    );
+    assert!(!Harness::stopped(leftover.0), "the group got no signal");
+    let scans = std::fs::read_to_string(&started).unwrap_or_default();
+    let scans: Vec<i32> = scans.lines().filter_map(|l| l.parse().ok()).collect();
+    assert!(!scans.is_empty(), "the member scan ran this ps");
+    for pid in scans {
+        Harness::poll_until("the ps is ended", Duration::from_secs(30), || {
+            Harness::stopped(pid)
+        });
     }
 }
