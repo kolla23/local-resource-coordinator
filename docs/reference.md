@@ -17,7 +17,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-08: a kill between two attempts stops the job before the next attempt (issue #329). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-19: the page names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of an id that another record carries counts as a name, and fairq finds no group in the records (issue #271). -->
-<!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write (issue #166). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write, and what fairq pause, resume and abort do when they cannot save the pause (issue #166). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -767,6 +767,12 @@ stops. It covers your queue only; it does not pause another user of the
 machine. A job with `--retries` is still a job that operates: the next attempt
 starts, and the job keeps its locks, until the last attempt stops.
 
+If fairq cannot write that file, for example on a full disk, `fairq pause` makes
+no request and gives the code 1. `fairq resume` and `fairq abort` still do their
+work. They say that it is not saved, and they give the code 1: a coordinator
+that starts later reads the earlier file. With `--json`, `not_saved` (resume)
+and `pause_not_saved` (abort) give the reason, and null says that it is saved.
+
 If fairq cannot read that file, it holds the queue and says so. A file that fairq
 cannot read can hold a pause, and fairq does not know. That hold is the request
 `fault`, and `fairq resume queue --pause fault` writes a new file.
@@ -879,7 +885,9 @@ The pause and each cancel go to the disk before the answer. A coordinator that
 stops during the command therefore leaves no cancelled job that comes back. If
 the connection ends, run `fairq abort` again for the rest. A record that fairq
 could not write is not counted as cancelled: the job stays in the queue, the
-answer names it, and the exit code is 1.
+answer names it, and the exit code is 1. A pause that fairq could not write
+holds the queue only while this coordinator operates: the command says so, and
+the exit code is 1.
 
 The queue **stays paused**. The abort adds a pause request of its own, with no
 end, and the answer gives its id; `fairq resume queue --pause ID` ends it. The

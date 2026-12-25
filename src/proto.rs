@@ -2,6 +2,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the note on `signalled` names a job stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-14: the field `owned` of Submit (issue #347).
+// Modified by the local-resource-coordinator fork, 2026-12-24: the answers to a resume and to an abort say why the pause file was not written (issue #166).
 //! This module defines the messages between the CLI and the coordinator.
 //!
 //! Each message is one JSON object on one line. This format is simple to read
@@ -618,6 +619,9 @@ pub enum Response {
         /// The answer to a `Resume`: the requests that it ended.
         #[serde(default)]
         resumed: Option<Vec<crate::pause::PauseView>>,
+        /// The answer to a `Resume` that took effect and that is not in the pause file: why.
+        #[serde(default)]
+        not_saved: Option<String>,
     },
     /// What an `Abort` request did.
     ///
@@ -648,6 +652,9 @@ pub enum Response {
         /// The receipt of the pause request that this abort added.
         #[serde(default)]
         pause: Option<PauseReceipt>,
+        /// Why that request is not in the pause file. It stands while this coordinator operates.
+        #[serde(default)]
+        pause_not_saved: Option<String>,
         /// Every standing request of the queue after the abort.
         #[serde(default)]
         pauses: Vec<crate::pause::PauseView>,

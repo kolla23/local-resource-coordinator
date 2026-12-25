@@ -20,6 +20,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-10: a CancelMany stops in lifecycle::cancel_many: every job of the request leaves the queue under one lock (issue #339).
 // Modified by the local-resource-coordinator fork, 2026-12-14: a Submit that says `owned` gives its job to its connection (issue #347).
 // Modified by the local-resource-coordinator fork, 2026-12-23: a line of the log whose write fails is lost and ends nothing, and `say` writes a line to stderr the same way (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-24: a pause that cannot be saved is refused, and the answer to a resume says when it was not saved (issue #166).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -1002,18 +1003,19 @@ impl State {
             since: self.paused.since(),
             receipt,
             resumed,
+            not_saved: None,
         }
     }
 
-    /// Writes the pause file after a change.
+    /// Writes the pause file after a change, and gives the reason when it could not.
     ///
     /// A pause that stays in this process only would go away with the
     /// coordinator, and the queue would start work behind the person who asked
     /// for a quiet machine. See the `pause` module.
-    pub fn save_pause(&self) {
-        if let Err(e) = self.paused.write() {
-            log(&format!("fairq could not write the pause record: {e:#}"));
-        }
+    pub fn save_pause(&self) -> Option<String> {
+        let why = format!("{:#}", self.paused.write().err()?);
+        log(&format!("fairq could not write the pause record: {why}"));
+        Some(why)
     }
 
     /// Says why a submission cannot take this id, or `None` when no job and no submission
@@ -2454,32 +2456,48 @@ fn handle_pause(
 
     let mut state = coord.state.lock().unwrap();
 
-    let (created, id) = match target {
+    // The file goes first and the memory follows: a pause that fairq cannot save would go away
+    // with this coordinator, so fairq makes none and says so.
+    let mut next = state.paused.clone();
+    let (created, id, done) = match target {
         PauseTarget::Queue => {
-            let created = state.paused.add_queue(record);
-            log("a person paused the queue; fairq starts no job");
-            (created, state.paused.queue.last().map(|r| r.id.clone()))
+            let created = next.add_queue(record);
+            let done = String::from("a person paused the queue; fairq starts no job");
+            (created, next.queue.last().map(|r| r.id.clone()), done)
         }
         PauseTarget::Lock { name } => {
             let name = match resolve_paused_lock(&state, &name) {
                 Ok(n) => n,
                 Err(msg) => return Response::error(ErrorKind::WrongState, msg),
             };
-            log(&format!(
-                "a person asked for the lock `{}`",
-                crate::job::safe_name(&name)
-            ));
-            let created = state.paused.add_lock(&name, record);
-            let id = state
-                .paused
+            let created = next.add_lock(&name, record);
+            let id = next
                 .locks
                 .get(&name)
                 .and_then(|l| l.last())
                 .map(|r| r.id.clone());
-            (created, id)
+            let done = format!(
+                "a person asked for the lock `{}`",
+                crate::job::safe_name(&name)
+            );
+            (created, id, done)
         }
     };
-    state.save_pause();
+    if let Err(e) = next.write() {
+        log(&format!(
+            "fairq refused a pause that it could not save: {e:#}"
+        ));
+        return Response::error(
+            ErrorKind::Internal,
+            format!(
+                "fairq made no pause request, because it could not save it: {e:#}\n\
+                 A pause that is not on the disk goes away with the coordinator. Nothing \
+                 changed: each request that stood before still stands."
+            ),
+        );
+    }
+    state.paused = next;
+    log(&done);
 
     let receipt = id.map(|pause_id| crate::proto::PauseReceipt {
         pause_id,
@@ -2601,9 +2619,12 @@ fn handle_resume(
             }
         }
     }
-    state.save_pause();
+    let why = state.save_pause();
 
-    let answer = state.pause_state(reader.as_deref(), None, Some(resumed));
+    let mut answer = state.pause_state(reader.as_deref(), None, Some(resumed));
+    if let Response::PauseState { not_saved, .. } = &mut answer {
+        *not_saved = why;
+    }
     drop(state);
     coord.notify();
     answer

@@ -7,6 +7,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-09: the cancel step takes the reason of the record and is shared with fairq cancel, with the refusal for a record that fairq could not write (issue #322).
 // Modified by the local-resource-coordinator fork, 2026-12-10: fairq cancel takes every job of one request out of the queue under one lock, in cancel_many (issue #339).
 // Modified by the local-resource-coordinator fork, 2026-12-18: fairq run reads STARTING_WAIT (issue #360).
+// Modified by the local-resource-coordinator fork, 2026-12-24: the answer to an abort says when its pause was not saved (issue #166).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -600,6 +601,9 @@ pub struct AbortPlan {
     pub outside: usize,
     /// The receipt of the pause request that the plan added.
     pub pause: Option<crate::proto::PauseReceipt>,
+    /// Why that request is not on the disk. It holds the queue all the same: a refusal would
+    /// leave the jobs to start.
+    pub pause_not_saved: Option<String>,
 }
 
 /// Tests one job against the scope of an abort.
@@ -675,7 +679,7 @@ pub fn plan_abort(
             created,
             until: None,
         });
-    state.save_pause();
+    let pause_not_saved = state.save_pause();
 
     let now = crate::sys::now_secs();
     let mut cancelled = Vec::new();
@@ -742,6 +746,7 @@ pub fn plan_abort(
         running,
         outside,
         pause,
+        pause_not_saved,
     }
 }
 
@@ -924,6 +929,7 @@ pub fn abort(
         continues,
         outside: plan.outside,
         pause: plan.pause,
+        pause_not_saved: plan.pause_not_saved,
         pauses: crate::pause::views(&coord.state.lock().unwrap().paused.queue, issuer.as_deref()),
     }
 }
