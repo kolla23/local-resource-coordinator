@@ -402,7 +402,8 @@ mod tests {
     #[test]
     fn a_zombie_group_leader_keeps_its_start_and_its_group() {
         use std::os::unix::process::CommandExt;
-        let mut leader = std::process::Command::new("cat")
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & read end"])
             .process_group(0)
             .stdin(std::process::Stdio::piped())
             .spawn()
@@ -420,13 +421,27 @@ mod tests {
         };
         let (zombie, ended) = (process_is_zombie(pid), process_start_token(pid));
         let reserved = zombie_group_leader(pid);
+        #[cfg(target_os = "macos")]
+        let shown = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let to = (&raw mut info).cast();
+            let rc = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, to, size);
+            let start = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
+            let (status, group) = (info.pbi_status, info.pbi_pgid);
+            format!("{rc} of {size} bytes, status {status}, group {group}, start {start}")
+        };
+        #[cfg(not(target_os = "macos"))]
+        let shown = "not asked";
         let facts = format!(
-            "zombie {zombie}, start {ran:?} then {ended:?}, reserved {reserved}, getpgid {}, \
-             kill 0 {}, killpg 0 {}, members {:?}",
+            "pid {pid}, zombie {zombie}, start {ran:?} then {ended:?}, reserved {reserved}, \
+             getpgid {}, kill 0 {}, killpg 0 {}, members {:?}, info with arg 1: {shown}, \
+             killpg KILL {}",
             said(unsafe { libc::getpgid(pid) }),
             said(unsafe { libc::kill(pid, 0) }),
             said(unsafe { libc::killpg(pid, 0) }),
             group_members(pid),
+            said(unsafe { libc::killpg(pid, libc::SIGKILL) }),
         );
         leader.wait().unwrap();
         assert!(ran.is_some() && zombie, "{facts}");
