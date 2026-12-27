@@ -6,6 +6,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-07: the note on clear_user_kill names the mark that a kill writes after fairq decided an attempt (issue #321).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the mark of a kill gives the fault of its open to the caller (issue #328).
 // Modified by the local-resource-coordinator fork, 2026-12-08: the note on clear_user_kill names the first attempt, the one that deletes the mark (issue #329).
+// Modified by the local-resource-coordinator fork, 2026-12-26: a mark is a regular file, written and read as one, with no link followed and no wait; the mark of a kill says if the call made it, and a refused kill takes it back (issues #172, #331).
 //! This module reports a kill for memory. It applies no limit.
 //!
 //! fairq does not limit a job. A claim decides what STARTS and when, and a job
@@ -192,7 +193,7 @@ pub fn oom_evidence(job_dir: &Path) -> bool {
     // A count in a cgroup means nothing without the value from the start of the
     // attempt, and the supervisor alone holds that value. The supervisor
     // records what it found, and this function reads that record.
-    job_dir.join("oom").exists()
+    is_a_mark(&job_dir.join("oom"))
 }
 
 /// Records an out-of-memory event for a job.
@@ -211,8 +212,12 @@ fn write_mark(path: &Path) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         // A link planted at this name fails the open: nothing is made or changed through it.
-        .custom_flags(libc::O_NOFOLLOW)
+        // A FIFO with no reader fails it too, where it held the open and the kill (#331).
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is not a regular file"));
+    }
     crate::paths::make_private(&file);
     file.write_all(b"1").ok();
     Ok(())
@@ -242,13 +247,31 @@ pub fn clear_oom(job_dir: &Path) {
 /// support.
 ///
 /// This mark is thus the first evidence, and it wins against the counter.
-pub fn mark_user_kill(job_dir: &Path) -> std::io::Result<()> {
-    write_mark(&job_dir.join("killed-by-user"))
+pub fn mark_user_kill(job_dir: &Path) -> std::io::Result<bool> {
+    // True when this call made the mark: a refused kill takes back only such a mark (#172).
+    if was_user_killed(job_dir) {
+        return Ok(false);
+    }
+    write_mark(&job_dir.join("killed-by-user")).map(|()| true)
 }
 
 /// Tests if a command stopped this job.
 pub fn was_user_killed(job_dir: &Path) -> bool {
-    job_dir.join("killed-by-user").exists()
+    is_a_mark(&job_dir.join("killed-by-user"))
+}
+
+/// Says that a mark is at `path`: a regular file, with no link followed. A link or a folder at
+/// the name of a mark is no mark (#331).
+fn is_a_mark(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Takes back the mark of a kill that sent no signal (#172). No mark there is no fault.
+pub fn forget_user_kill(job_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(job_dir.join("killed-by-user")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Deletes that mark.
@@ -506,5 +529,30 @@ mod tests {
 
         assert_eq!(bytes, b"ORIGINAL\n", "the target keeps its bytes");
         assert_eq!(mode, 0o644, "the target keeps its mode");
+    }
+
+    /// The writer refuses a FIFO at once, with a reader and with none, as the reader of the mark
+    /// takes it for no mark (#331). A row would hang with the open, so this gives it a limit.
+    #[test]
+    fn the_mark_of_a_kill_is_not_written_to_a_fifo() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = crate::testutil::temp_dir().join(format!("fairq-fifo-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = dir.join("killed-by-user");
+        let path = std::ffi::CString::new(name.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        for read in [false, true] {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).custom_flags(libc::O_NONBLOCK);
+            let _reader = read.then(|| open.open(&name).unwrap());
+            let (said, wrote) = std::sync::mpsc::channel();
+            let job = dir.clone();
+            std::thread::spawn(move || said.send(mark_user_kill(&job)));
+            let wrote = wrote.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(matches!(wrote, Ok(Err(_))), "a reader {read}: {wrote:?}");
+            assert!(!was_user_killed(&dir), "a FIFO is no mark");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

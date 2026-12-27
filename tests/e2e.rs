@@ -89,6 +89,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-22: a row counts the wait calls that a coordinator's starting thread makes from its socket until its first connection has its thread (issue #391).
 // Modified by the local-resource-coordinator fork, 2026-12-23: rows for a coordinator and a supervisor that cannot write their log (issue #166), and for a record whose write leaves no temporary file (issue #195).
 // Modified by the local-resource-coordinator fork, 2026-12-25: a row for a ps that lists the processes and does not end (issue #164).
+// Modified by the local-resource-coordinator fork, 2026-12-26: rows for what a refused kill leaves of a job, for a kill of an attempt that just ended, and for a link or a folder at the name of a mark (issues #172, #361, #331).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -3866,13 +3867,24 @@ fn assert_no_process_reply(out: &Output) {
     );
 }
 
-/// Checks that a `fairq kill` refused with the reply for group members fairq could not verify.
+/// What a refused kill says of a job whose leader runs in another group (#172).
 #[cfg(unix)]
-fn assert_unconfirmed_reply(out: &Output, id: &str) {
+const KEEPS_RUNNING: &str = " The job keeps running, and its `--retries` still apply.";
+
+/// What a refused kill says once the leader of the job ended (#172).
+#[cfg(unix)]
+const RECORDED_NO_KILL: &str =
+    " fairq recorded no kill, so this command changed neither the job's \
+     result nor its `--retries`.";
+
+/// Checks that a `fairq kill` refused with the reply for group members fairq could not verify,
+/// and with `stays`, its sentence about the job: none beside the mark of another kill.
+#[cfg(unix)]
+fn assert_unconfirmed_reply(out: &Output, id: &str, stays: &str) {
     let id: uuid::Uuid = id.parse().unwrap();
     let sentence = format!(
         "fairq could not confirm that the processes left in the group of the job {id} are its own, \
-         so it sent no signal. The log of the coordinator says why."
+         so it sent no signal.{stays} The log of the coordinator says why."
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -4089,7 +4101,7 @@ fn a_kill_leaves_alone_a_collected_leaders_group_it_cannot_verify() {
         out.status.code(),
         kill_said(&out)
     );
-    assert_unconfirmed_reply(&out, &id);
+    assert_unconfirmed_reply(&out, &id, RECORDED_NO_KILL);
     let uuid: uuid::Uuid = id.parse().unwrap();
     let line = format!(
         "job {uuid}: fairq leaves the process group {leader} alone: its member {} may have started \
@@ -4157,7 +4169,7 @@ fn a_kill_leaves_alone_a_group_whose_leader_left_it() {
         kill_said(&out)
     );
     assert!(Harness::runs(leader.0), "the leader must get no signal");
-    assert_unconfirmed_reply(&out, &job.id);
+    assert_unconfirmed_reply(&out, &job.id, KEEPS_RUNNING);
     let uuid: uuid::Uuid = job.id.parse().unwrap();
     let n = leader.0;
     let line = format!(
@@ -7762,7 +7774,7 @@ fn a_kill_in_recoverys_window_leaves_an_unverified_group_alone() {
     let out = h.fairq_within(&["kill", &job.id, "--signal", "KILL"], FIRST_ANSWER);
     let took = start.elapsed();
     eprintln!("unverified-kill: {} ms", took.as_millis());
-    assert_unconfirmed_reply(&out, &job.id);
+    assert_unconfirmed_reply(&out, &job.id, RECORDED_NO_KILL);
     // (b) The kill was answered while the check was held: only the last line lets the check go.
     the_leftover_check_is_held(&h, &job.id);
     std::fs::write(&gate, "").unwrap();
@@ -22978,16 +22990,17 @@ fn a_mark_that_an_attempt_finds_at_its_start_does_not_decide_that_attempt() {
     assert!(!mark.exists(), "the attempt deleted the mark at its start");
 }
 
-/// A kill that wrote its mark and then sent no signal still ends the retries of that attempt: the
-/// mark records that a command asked for the stop, and the record keeps the job's own exit code.
+/// A kill that fairq refused, with no signal sent, decides nothing: the job ends with its own
+/// result, and `--retries` starts it again (#172).
 #[test]
 #[cfg(unix)]
-fn a_kill_that_sent_no_signal_still_ends_the_retries_of_the_attempt() {
+fn a_refused_kill_leaves_the_job_its_own_result_and_its_retries() {
     let h = Harness::new("killrefused", ABORT_CONFIG);
+    let done = h.root.join("done");
     let id = h.submit(&[
         "submit",
         "--retries",
-        "2",
+        "1",
         "--mem",
         "128MB",
         "--cpu",
@@ -22995,8 +23008,9 @@ fn a_kill_that_sent_no_signal_still_ends_the_retries_of_the_attempt() {
         "--",
         TESTJOB,
         "leave-group",
-        "sleep",
-        "5",
+        "wait-for",
+        done.to_str().unwrap(),
+        "60",
         "exit",
         "3",
     ]);
@@ -23010,17 +23024,333 @@ fn a_kill_that_sent_no_signal_still_ends_the_retries_of_the_attempt() {
         },
     );
     let out = h.fairq(&["kill", &id]);
-    assert_unconfirmed_reply(&out, &id);
+    assert_unconfirmed_reply(&out, &id, KEEPS_RUNNING);
+    assert_eq!(h.refusal_lines().len(), 1, "the kill ran its check once");
+    assert!(
+        h.log_lines("took back the mark").is_empty(),
+        "a kill that its first check refuses writes no mark"
+    );
+    assert!(!h.job_dir(&id).join("killed-by-user").exists(), "no mark");
 
+    std::fs::write(&done, "").unwrap();
     let wait = h.fairq_within(&["wait", &id, "--timeout", "90s"], Duration::from_secs(120));
     let s = h.status_json(&id);
-    assert_eq!(s["state"], "killed", "a command asked for the stop: {s}");
-    assert_eq!(s["attempts"], 1, "no new attempt may start: {s}");
+    assert_eq!(s["state"], "failed", "no signal stopped the job: {s}");
+    assert_eq!(s["attempts"], 2, "the retry still applies: {s}");
     assert_eq!(
         s["exit_code"], 3,
         "the record keeps the job's own code: {s}"
     );
-    assert_eq!(wait.status.code(), Some(125), "the wait: {s}");
+    assert_eq!(wait.status.code(), Some(3), "the wait: {s}");
+}
+
+/// Holds each `fairq kill` between its first check and its mark until the row makes the file
+/// this gives, or says the build has no such switch.
+#[cfg(unix)]
+fn hold_a_kill_before_its_mark(h: &mut Harness) -> Option<PathBuf> {
+    // The switch exists in a debug build only.
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to hold a kill before its mark");
+        return None;
+    }
+    let gate = h.root.join("kill-mark");
+    h.extra_env.push((
+        "FAIRQ_TEST_HOLD_A_KILL_BEFORE_ITS_MARK".into(),
+        gate.display().to_string(),
+    ));
+    Some(gate)
+}
+
+/// A job, the number `$2`, that leaves its group once `$0/end$2` is there, and ends with the
+/// code 3 once `$0/done` is there.
+#[cfg(unix)]
+const LEAVES_ITS_GROUP: &str = r#"until [ -e "$0/end$2" ]; do sleep 0.1; done
+    exec "$1" leave-group wait-for "$0/done" 60 exit 3"#;
+
+/// As above, with no change of group. A process in a group of its own holds the output until
+/// `$0/close` is there: until then the record names the ended leader.
+#[cfg(unix)]
+const ENDS_WITH_ITS_OUTPUT_OPEN: &str = r#"until [ -e "$0/end$2" ]; do sleep 0.1; done; set -m
+    (for i in $(seq 250); do [ -e "$0/close" ] || sleep 0.1; done) & exit 3"#;
+
+/// Starts `script` as each job of a group, with `$0` the folder of the row, `$1` the test job and
+/// `$2` the line of `lines`. Gives the group, and each id and leader once the jobs operate.
+#[cfg(unix)]
+fn jobs_told_to_end(
+    h: &Harness,
+    retries: &str,
+    script: &str,
+    lines: &str,
+) -> (String, Vec<(String, i32)>) {
+    let input = h.root.join("lines");
+    std::fs::write(&input, lines).unwrap();
+    let c = h.root.to_str().unwrap();
+    let options = ["submit", "--each-line", input.to_str().unwrap()];
+    let claim = ["--mem", "128MB", "--cpu", "1", "--retries", retries, "--"];
+    let job = ["bash", "-c", script, c, TESTJOB, "{}"];
+    let group = h.ok(&[&options[..], &claim, &job].concat());
+    let group = group.trim().to_string();
+    let listed = h.ok(&["list", "--group", &group, "--json"]);
+    let listed: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+    let operates = |job: &serde_json::Value| {
+        let id = job["id"].as_str().unwrap().to_string();
+        h.until("the job operates", Duration::from_secs(30), || {
+            h.has_started(&id) && h.status_json(&id)["pid"].as_i64().is_some()
+        });
+        let pid = h.status_json(&id)["pid"].as_i64().unwrap() as i32;
+        (id, pid)
+    };
+    let jobs = listed.iter().map(operates).collect();
+    (group, jobs)
+}
+
+/// `jobs_told_to_end` with one job, which `$0/end0` tells to end.
+#[cfg(unix)]
+fn a_job_told_to_end(h: &Harness, retries: &str, script: &str) -> (String, String, i32) {
+    let (group, mut jobs) = jobs_told_to_end(h, retries, script, "0\n");
+    let (id, pid) = jobs.remove(0);
+    (group, id, pid)
+}
+
+/// Starts `fairq kill` of job `id` and waits until the coordinator holds it before its mark.
+#[cfg(unix)]
+fn a_held_kill(h: &Harness, id: &str) -> std::process::Child {
+    let kill = h.spawn(&["kill", id]);
+    h.until("the coordinator holds the kill", FIRST_ANSWER, || {
+        let line = format!("job {id}: fairq holds the kill before its mark");
+        !h.log_lines(&line).is_empty()
+    });
+    kill
+}
+
+/// Holds a `fairq kill` of the job, a `LEAVES_ITS_GROUP`, lets the leader leave its group and then
+/// lets the kill go. Gives what the kill said, the code of a wait for the job and its record.
+#[cfg(unix)]
+fn a_kill_whose_job_leaves_its_group_before_the_mark(
+    h: &Harness,
+    (id, pid, gate): (&str, i32, &Path),
+) -> (Output, Option<i32>, serde_json::Value) {
+    let kill = a_held_kill(h, id);
+    std::fs::write(h.root.join("end0"), "").unwrap();
+    h.until("the leader leaves its group", FIRST_ANSWER, || {
+        (unsafe { libc::getpgid(pid) }) != pid
+    });
+    std::fs::write(gate, "").unwrap();
+    let out = kill.wait_with_output().expect("the kill ends");
+    std::fs::write(h.root.join("done"), "").unwrap();
+    let wait = h.fairq_within(&["wait", id, "--timeout", "90s"], Duration::from_secs(120));
+    (out, wait.status.code(), h.status_json(id))
+}
+
+/// A kill whose first check passed, and whose check before the signal refuses it, takes back the
+/// mark that it made: the job ends with its own result, and `--retries` starts it again (#172).
+#[test]
+#[cfg(unix)]
+fn a_kill_refused_after_its_mark_takes_the_mark_back() {
+    let mut h = Harness::new("killtakesback", ABORT_CONFIG);
+    let Some(gate) = hold_a_kill_before_its_mark(&mut h) else {
+        return;
+    };
+    let (_, id, pid) = a_job_told_to_end(&h, "1", LEAVES_ITS_GROUP);
+
+    let (out, wait, s) = a_kill_whose_job_leaves_its_group_before_the_mark(&h, (&id, pid, &gate));
+
+    assert_unconfirmed_reply(&out, &id, KEEPS_RUNNING);
+    let took_back = h.log_lines("fairq took back the mark of a kill that sent no signal");
+    assert_eq!(took_back.len(), 1, "the kill took back the mark it made");
+    assert!(!h.job_dir(&id).join("killed-by-user").exists(), "no mark");
+    assert_eq!(s["state"], "failed", "no signal stopped the job: {s}");
+    assert_eq!(s["attempts"], 2, "the retry still applies: {s}");
+    assert_eq!(wait, Some(3), "the wait: {s}");
+}
+
+/// A kill that fairq refuses leaves the mark of an earlier kill that sent its signal, and makes
+/// no promise about the job: the job ends `killed`, and `--retries` starts nothing (#172).
+#[test]
+#[cfg(unix)]
+fn a_refused_kill_leaves_the_mark_of_a_kill_that_signalled() {
+    let mut h = Harness::new("killbeside", ABORT_CONFIG);
+    let Some(gate) = hold_a_kill_before_its_mark(&mut h) else {
+        return;
+    };
+    // A process stays in the group, so only the check keeps the second kill's signal from it.
+    let script = format!("sleep 60 >/dev/null 2>&1 & {LEAVES_ITS_GROUP}");
+    let (_, id, pid) = a_job_told_to_end(&h, "1", &script);
+    let mark = h.job_dir(&id).join("killed-by-user");
+    // The first kill is not held, and its signal ends nothing: no process of the job acts on it.
+    std::fs::write(&gate, "").unwrap();
+    let winch = libc::SIGWINCH.to_string();
+    h.ok(&["kill", &id, "--signal", &winch, "--grace", "300s"]);
+    assert!(mark.exists(), "the kill that signalled made its mark");
+    std::fs::remove_file(&gate).unwrap();
+
+    let (out, wait, s) = a_kill_whose_job_leaves_its_group_before_the_mark(&h, (&id, pid, &gate));
+
+    assert_unconfirmed_reply(&out, &id, "");
+    assert!(mark.exists(), "the mark of the first kill stays");
+    assert!(h.log_lines("took back the mark").is_empty(), "no mark went");
+    assert_eq!(s["state"], "killed", "a kill signalled the job: {s}");
+    assert_eq!(s["attempts"], 1, "no new attempt may start: {s}");
+    assert_eq!(s["exit_code"], 3, "the record keeps the job's code: {s}");
+    assert_eq!(wait, Some(125), "the wait: {s}");
+}
+
+/// The first attempt leaves a zombie in its group, whose parent runs in a group of its own, and
+/// ends once `$0/end$2` is there. The second one runs until `$0/done` is there.
+#[cfg(unix)]
+const LEAVES_A_ZOMBIE: &str = r#"[ -e "$0/second" ] && exec "$1" wait-for "$0/done" 60 exit 3
+    perl -e 'fork or exit; setpgrp; open F, ">$ARGV[1]";
+        for (1..60) { sleep 1 unless -e $ARGV[0] }' "$0/done" "$0/second" >/dev/null 2>&1 &
+    until [ -e "$0/end$2" ] && [ -e "$0/second" ]; do sleep 0.1; done; exit 3"#;
+
+/// A kill that read the pid of an attempt before the next one started signals the one that runs,
+/// also while the group of the first one can still take a signal (#172).
+#[test]
+#[cfg(unix)]
+fn a_kill_held_over_the_end_of_an_attempt_signals_the_next_one() {
+    let mut h = Harness::new("killnextattempt", ABORT_CONFIG);
+    let Some(gate) = hold_a_kill_before_its_mark(&mut h) else {
+        return;
+    };
+    let (_, id, first) = a_job_told_to_end(&h, "1", LEAVES_A_ZOMBIE);
+    let kill = a_held_kill(&h, &id);
+    std::fs::write(h.root.join("end0"), "").unwrap();
+    h.until("the second attempt runs", FIRST_ANSWER, || {
+        let s = h.status_json(&id);
+        s["attempts"] == 2 && s["pid"].as_i64().is_some_and(|p| p != i64::from(first))
+    });
+    if cfg!(target_os = "linux") {
+        let left = unsafe { libc::killpg(first, 0) };
+        assert_eq!(left, 0, "the group of the first attempt takes a signal");
+    }
+    std::fs::write(&gate, "").unwrap();
+    let out = kill.wait_with_output().expect("the kill ends");
+
+    let wait = h.fairq_within(&["wait", &id, "--timeout", "30s"], Duration::from_secs(60));
+    let s = h.status_json(&id);
+    std::fs::write(h.root.join("done"), "").unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", kill_said(&out));
+    assert_eq!(wait.status.code(), Some(125), "the kill said ok: {s}");
+    assert_eq!(s["state"], "killed", "{s}");
+    assert_eq!(s["attempts"], 2, "{s}");
+}
+
+/// Runs a kill on an `ENDS_WITH_ITS_OUTPUT_OPEN` job whose attempt ended and is not recorded yet.
+/// With `held` the attempt ends between the first check of the kill and its mark.
+#[cfg(unix)]
+fn a_kill_that_meets_an_ended_attempt(
+    retries: &str,
+    how: &str,
+) -> (Output, Duration, Option<i32>, serde_json::Value) {
+    let mut h = Harness::new(&format!("killended{retries}{how}"), ABORT_CONFIG);
+    let gate = (how == "held").then(|| hold_a_kill_before_its_mark(&mut h));
+    let (group, id, pid) = a_job_told_to_end(&h, retries, ENDS_WITH_ITS_OUTPUT_OPEN);
+    let early = gate.is_some().then(|| a_held_kill(&h, &id));
+    if early.is_some() {
+        // Longer than a kill waits: its 5 s begin only after this first try.
+        std::thread::sleep(Duration::from_secs(6));
+    }
+    std::fs::write(h.root.join("end0"), "").unwrap();
+    h.until("the attempt ended", FIRST_ANSWER, || {
+        (unsafe { libc::kill(pid, 0) }) != 0
+    });
+    let s = h.status_json(&id);
+    assert_eq!(s["pid"], pid, "the record names the ended leader: {s}");
+    let start = Instant::now();
+    let mut kill = early.unwrap_or_else(|| match how {
+        "abort" => h.spawn(&["abort", "--all"]),
+        "group" => h.spawn(&["kill", &group]),
+        _ => h.spawn(&["kill", &id]),
+    });
+    std::fs::write(h.root.join("kill-mark"), "").unwrap();
+    let mark = h.job_dir(&id).join("killed-by-user");
+    h.until("the kill wrote its mark or answered", FIRST_ANSWER, || {
+        mark.exists() || kill.try_wait().unwrap().is_some()
+    });
+    std::fs::write(h.root.join("close"), "").unwrap();
+    let out = kill.wait_with_output().expect("the kill ends");
+    let took = start.elapsed();
+    let wait = h.fairq_within(&["wait", &id, "--timeout", "90s"], Duration::from_secs(120));
+    let s = h.status_json(&id);
+    assert_eq!(s["exit_code"], 3, "the record keeps the job's code: {s}");
+    assert_eq!(mark.exists(), s["state"] == "killed", "the mark: {s}");
+    (out, took, wait.status.code(), s)
+}
+
+/// A kill that meets an attempt that just ended, with a retry left, stops the retries as a kill
+/// between two attempts does (#172).
+#[test]
+#[cfg(unix)]
+fn a_kill_of_an_attempt_that_just_ended_starts_no_new_attempt() {
+    // The switch that holds a kill exists in a debug build only.
+    let ways = ["kill", "group", "abort", "held"];
+    for how in &ways[..if cfg!(debug_assertions) { 4 } else { 3 }] {
+        let (out, took, wait, s) = a_kill_that_meets_an_ended_attempt("1", how);
+        assert_eq!(s["state"], "killed", "{how}: {s}");
+        assert_eq!(s["attempts"], 1, "{how}: no new attempt may start: {s}");
+        assert_eq!(wait, Some(125), "{how}: the wait: {s}");
+        // Only a machine that needs more than the 5 s of a kill for this may see their end.
+        let said = kill_said(&out);
+        let recorded = said.contains("fairq recorded the kill, so no new attempt starts.");
+        let accepted = out.status.code() == Some(0);
+        assert!(
+            accepted || recorded && took >= Duration::from_secs(5),
+            "{how}: {took:?}: {said}"
+        );
+    }
+}
+
+/// A kill of many jobs signals each before it waits for one whose attempt just ended: the output
+/// of that one stays open until the coordinator signalled the other (#172).
+#[test]
+#[cfg(unix)]
+fn a_kill_of_many_jobs_signals_each_before_it_waits_for_one() {
+    for how in ["group", "names", "abort"] {
+        let two = ABORT_CONFIG.replacen("cpu = \"1\"", "cpu = \"2\"", 1);
+        let h = Harness::new(&format!("killmany{how}"), &two);
+        let (group, jobs) = jobs_told_to_end(&h, "1", ENDS_WITH_ITS_OUTPUT_OPEN, "0\n1\n");
+        // The job that ends comes first in the kill: an abort goes by the id.
+        let first = usize::from(how == "abort" && jobs[1].0 < jobs[0].0);
+        let ((ended, pid), (other, _)) = (&jobs[first], &jobs[1 - first]);
+        std::fs::write(h.root.join(format!("end{first}")), "").unwrap();
+        h.until("the attempt ended", FIRST_ANSWER, || {
+            (unsafe { libc::kill(*pid, 0) }) != 0
+        });
+        let args: &[&str] = match how {
+            "group" => &["kill", &group],
+            "names" => &["kill", ended, other],
+            _ => &["abort", "--all"],
+        };
+        let kill = h.spawn(args);
+        let at = |what: String| h.log_lines("job ").iter().position(|l| l.contains(&what));
+        let sent = || at(format!("job {other} received the signal"));
+        h.until("the other job gets its signal", FIRST_ANSWER, || {
+            sent().is_some()
+        });
+        let gave_up = at(format!("job {ended}: the record did not change"));
+        assert!(gave_up.is_none() || gave_up > sent(), "{how}: too late");
+
+        std::fs::write(h.root.join("close"), "").unwrap();
+        kill.wait_with_output().expect("the kill ends");
+        for (id, _) in &jobs {
+            h.fairq_within(&["wait", id, "--timeout", "90s"], Duration::from_secs(120));
+            let s = h.status_json(id);
+            assert_eq!(s["state"], "killed", "{how}: {s}");
+            assert_eq!(s["attempts"], 1, "{how}: no new attempt may start: {s}");
+        }
+    }
+}
+
+/// A kill that meets a job whose last attempt ended is refused with "has no process" and changes
+/// nothing: the job ends `failed` with its own code (#172).
+#[test]
+#[cfg(unix)]
+fn a_refused_kill_of_a_job_that_ended_leaves_it_its_own_result() {
+    let (out, _, wait, s) = a_kill_that_meets_an_ended_attempt("0", "kill");
+    assert_eq!(s["state"], "failed", "no signal stopped the job: {s}");
+    assert_eq!(wait, Some(3), "the wait: {s}");
+    assert_no_process_reply(&out);
+    assert!(kill_said(&out).contains(RECORDED_NO_KILL), "{out:?}");
 }
 
 /// The stop hook of a job that answers a kill with an exit code gets the state `killed` and that
@@ -31930,6 +32260,54 @@ fn a_killed_by_user_link_is_not_written() {
     assert_eq!(h.state_of(&id), "killed");
 }
 
+/// A link or a folder at the name of the mark is no mark of a kill: the attempt that fails keeps
+/// its own result, and `--retries` starts the next one (#331).
+#[test]
+fn a_killed_by_user_link_is_not_read_as_a_kill() {
+    for form in ["link", "folder"] {
+        let h = Harness::new(&format!("kill{form}read"), ABORT_CONFIG);
+        let target = a_target_file(&h);
+        let (id, _) = a_job_with_retries_whose_first_attempt_waits(&h, "trap 'exit 3' USR1");
+        match form {
+            "link" => plant_job(&h.job_dir(&id), "killed-by-user", &target),
+            _ => std::fs::create_dir(h.job_dir(&id).join("killed-by-user")).unwrap(),
+        }
+        let pid = h.status_json(&id)["pid"].as_i64().expect("the pid") as i32;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+
+        let wait = h.fairq_within(&["wait", &id, "--timeout", "60s"], Duration::from_secs(90));
+        let s = h.status_json(&id);
+        assert_eq!(
+            s["state"], "completed",
+            "{form}: no command killed the job: {s}"
+        );
+        assert_eq!(s["attempts"], 2, "{form}: the retry starts: {s}");
+        assert_eq!(wait.status.code(), Some(0), "{form}: the wait: {s}");
+        assert_unchanged(&target);
+    }
+}
+
+/// A link at the name of the mark of a kill for memory is no such mark: a KILL that no command
+/// sent gives `killed`, and the wait 125 (#331).
+#[test]
+fn an_oom_link_is_not_read_as_a_kill_for_memory() {
+    let h = Harness::new("oomlinkread", ABORT_CONFIG);
+    let target = a_target_file(&h);
+    let (id, _) = a_job_with_retries_whose_first_attempt_waits(&h, "true");
+    plant_job(&h.job_dir(&id), "oom", &target);
+    let pid = h.status_json(&id)["pid"].as_i64().expect("the pid") as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+
+    let wait = h.fairq_within(&["wait", &id, "--timeout", "60s"], Duration::from_secs(90));
+    let s = h.status_json(&id);
+    assert_eq!(
+        s["state"], "killed",
+        "the kernel stopped nothing for memory: {s}"
+    );
+    assert_eq!(wait.status.code(), Some(125), "the wait: {s}");
+    assert_unchanged(&target);
+}
+
 /// The verdict of the stop hook is not appended through a link (issue #88).
 #[test]
 fn the_hook_verdict_is_not_appended_through_a_link() {
@@ -33858,7 +34236,8 @@ fn ctrl_c_on_fairq_run_says_when_the_coordinator_refuses_the_kill_of_its_job() {
     let refusal = format!(
         "fairq: the coordinator did not stop the job {id}, which is now `running`. It answered: \
          fairq could not confirm that the processes left in the group of the job {id} are its \
-         own, so it sent no signal. The log of the coordinator says why.\n\
+         own, so it sent no signal. The job keeps running, and its `--retries` still apply. The \
+         log of the coordinator says why.\n\
          fairq: this command still waits for the job. Press Ctrl-C again to ask again, or use \
          `fairq kill {id}`, or `fairq cancel {id}` for a job that waits. If the job operates and \
          the answer stays the same, fairq cannot stop this job: end its processes yourself. Do \
@@ -33880,6 +34259,50 @@ fn ctrl_c_on_fairq_run_says_when_the_coordinator_refuses_the_kill_of_its_job() {
     assert_eq!(state, "running", "no signal reached the job: {err}");
     assert_eq!(out.status.code(), Some(125), "{err}");
     assert!(!err.contains("this command stopped the job"), "{err}");
+}
+
+/// A job that ends by itself after `fairq run` got a refusal of its kill keeps its own code, and
+/// the command does not say that something stopped it (#361).
+#[test]
+#[cfg(unix)]
+fn fairq_run_gives_the_code_of_a_job_that_ends_after_a_refused_kill() {
+    let h = Harness::with_default_config("runrefusedend");
+    let done = h.root.join("done");
+    let job = [
+        "--",
+        TESTJOB,
+        "print",
+        "the-job-began",
+        "--stderr",
+        "leave-group",
+        "wait-for",
+        done.to_str().unwrap(),
+        "60",
+        "exit",
+        "3",
+    ];
+    let (child, id, said) = a_fairq_run_that_says(&h, &job, "the-job-began");
+    h.until(
+        "the leader leaves its group",
+        Duration::from_secs(30),
+        || {
+            h.status_json(&id)["pid"]
+                .as_i64()
+                .is_some_and(|p| unsafe { libc::getpgid(p as i32) } != p as i32)
+        },
+    );
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+
+    h.until("the kill is refused", FIRST_ANSWER, || {
+        said.has("fairq could not confirm that the processes left in the group")
+    });
+    std::fs::write(&done, "").unwrap();
+    let out = wait_run(child, "the job ended by itself after a refused kill");
+    let err = said.whole();
+    let s = h.status_json(&id);
+    assert_eq!(s["state"], "failed", "no signal stopped the job: {s}");
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(!err.contains("something stopped the job"), "{err}");
 }
 
 /// The turns of a coordinator of the test that refuses each stop of a job for its state.

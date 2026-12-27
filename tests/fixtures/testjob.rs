@@ -8,8 +8,8 @@
 //!
 //!     exit N              stop with the exit code N
 //!     sleep SECS          wait SECS seconds (a fraction is allowed)
-//!     print TEXT          write TEXT and a new line to stdout
-//!     print TEXT --stderr write it to stderr instead
+//!     wait-for FILE SECS  wait until FILE is there, for at most SECS seconds
+//!     print TEXT [--stderr]  write TEXT and a new line to stdout, or to stderr
 //!     hold-mem MIB SECS   hold MIB mebibytes of touched memory for SECS seconds
 //!     spin SECS           busy-loop for SECS seconds (up to SECS of CPU time)
 //!     count FILE          add 1 to the number in FILE (0 if there is no FILE)
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
             eprintln!("testjob: {message}");
             eprintln!(
                 "usage: testjob [exit N | sleep SECS | print TEXT [--stderr] \
-                 | hold-mem MIB SECS | spin SECS | count FILE \
+                 | wait-for FILE SECS | hold-mem MIB SECS | spin SECS | count FILE \
                  | if-count-below N ... end | leave-group | end-main-thread SECS]..."
             );
             ExitCode::from(2)
@@ -65,6 +65,14 @@ fn run(args: &[String]) -> Result<u8, String> {
             "sleep" => {
                 let secs = seconds(take(&mut rest, "sleep")?)?;
                 std::thread::sleep(secs);
+            }
+            "wait-for" => {
+                let file = std::path::Path::new(take(&mut rest, "wait-for")?);
+                let limit = seconds(take(&mut rest, "wait-for")?)?;
+                let start = std::time::Instant::now();
+                while !file.exists() && start.elapsed() < limit {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
             "print" => {
                 let text = take(&mut rest, "print")?;
