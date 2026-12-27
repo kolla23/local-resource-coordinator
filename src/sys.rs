@@ -8,6 +8,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-03: the two forwarders lose their lint expectation, since the fix calls them; pid_namespace_identity forwards to src/os/ (issue #115).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the test module is last, as clippy 1.101 asks; no item changed.
+// Modified by the local-resource-coordinator fork, 2026-12-27: a test for the start and the group of a zombie group leader (issue #173).
 //! This module reads the machine capacity and the current machine load.
 //! It also holds the process functions that fairq needs.
 //!
@@ -394,6 +395,42 @@ mod tests {
         let _ = (leads, reserved);
         assert!(!alive, "a zombie is not a live job");
         assert!(!zombie_group_leader(-1) && !zombie_group_leader(0));
+    }
+
+    /// A zombie that leads its group shows the start and the group that it had while it ran: a
+    /// kill, reap and recovery signal what it left only then (#173).
+    #[test]
+    fn a_zombie_group_leader_keeps_its_start_and_its_group() {
+        use std::os::unix::process::CommandExt;
+        let mut leader = std::process::Command::new("cat")
+            .process_group(0)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = leader.id() as i32;
+        let ran = process_start_token(pid);
+        drop(leader.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !process_is_zombie(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let said = |rc: i32| match rc {
+            -1 => std::io::Error::last_os_error().to_string(),
+            rc => rc.to_string(),
+        };
+        let (zombie, ended) = (process_is_zombie(pid), process_start_token(pid));
+        let reserved = zombie_group_leader(pid);
+        let facts = format!(
+            "zombie {zombie}, start {ran:?} then {ended:?}, reserved {reserved}, getpgid {}, \
+             kill 0 {}, killpg 0 {}, members {:?}",
+            said(unsafe { libc::getpgid(pid) }),
+            said(unsafe { libc::kill(pid, 0) }),
+            said(unsafe { libc::killpg(pid, 0) }),
+            group_members(pid),
+        );
+        leader.wait().unwrap();
+        assert!(ran.is_some() && zombie, "{facts}");
+        assert!(ended == ran && reserved, "{facts}");
     }
 
     #[test]
