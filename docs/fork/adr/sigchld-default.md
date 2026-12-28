@@ -9,7 +9,7 @@
 A process that ignores SIGCHLD hands that setting to each program that it starts, and the setting passes through `exec`. The system then collects the ended children of such a program itself, and each wait for one fails with "No child processes". fairq did not set the signal, so a fairq that was started this way lost what its children answered. Measured on Linux (WSL2) with debug builds:
 
 - **The result of a job is lost.** A job that ends with 3 gives 121 in `fairq wait`, and its record holds no exit code. This holds for every job of a coordinator that was started this way, also for one that a usual shell submits later.
-- **The stop hook gets no exit code, and fairq reports a fault of a hook that worked.** The supervisor leaves no result, so the coordinator runs the hook (src/supervisor.rs:329) with an empty `FAIRQ_EXIT_CODE`. Its own wait then fails too, and hook.log and daemon.log say that the hook "gave an error at a test of its state: No child processes".
+- **The stop hook gets no exit code, and fairq reports a fault of a hook that worked.** The supervisor leaves no result, so the coordinator runs the hook (src/supervisor.rs:310) with an empty `FAIRQ_EXIT_CODE`. Its own wait then fails too, and hook.log and daemon.log say that the hook "gave an error at a test of its state: No child processes".
 - **`fairq version --check` cannot read its answer.** It runs `curl` or `wget` in the command itself, with no coordinator between them (src/commands.rs:6063), and says that fairq could not wait for the program.
 
 A job got the setting of whoever started the coordinator, never that of the shell that submitted it. What a job inherits is part of the launch protocol, so a change of it needs an ADR first (AGENTS.md).
