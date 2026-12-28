@@ -19,6 +19,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: the debug-only switch before kill_what_the_job_left's check holds it until a file is there, for at most 60 s, in place of a pause (issue #357).
 // Modified by the local-resource-coordinator fork, 2026-12-22: a debug-only switch holds stop_process_group at the last check of its TERM grace until a file is there, for at most 60 s, for the tests (issue #215).
 // Modified by the local-resource-coordinator fork, 2026-12-23: the lines for stderr go through daemon::say, log_without_panic is gone, since daemon::log ignores a failed write, and a write of the output that failed is named in the record (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: a group with no member listed is asked once more, and one that is gone holds nothing (issue #176); the zombie leader's start is read with its group (issue #173); the text of a stop between two attempts comes from job.rs, and a kill that comes once an attempt failed writes it too (issue #336).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -456,8 +457,12 @@ pub(crate) fn check_what_the_job_left(
     recorded_start: Option<u64>,
     recorded_ns: Option<(&str, u64)>,
 ) -> LeftGroup {
-    if sys::zombie_group_leader(pid) && sys::same_process_start(pid, recorded_start) {
-        return LeftGroup::TheJobs;
+    if sys::zombie_group_leader(pid, recorded_start) {
+        // macOS refuses each signal for a group of zombies alone: the job left nothing (#173).
+        return match unsafe { libc::killpg(pid, 0) } {
+            0 => LeftGroup::TheJobs,
+            _ => LeftGroup::Nothing,
+        };
     }
     // Pid N held (0 or EPERM) is the zombie case or another process, never a collected leader.
     if pid <= 0 || unsafe { libc::kill(pid, 0) } == 0 || !last_error_is(libc::ESRCH) {
@@ -565,6 +570,8 @@ fn collected_group(
     }
     let members = match sys::group_members(pid) {
         Some(members) if !members.is_empty() => members,
+        // No member came: only a group that is gone holds nothing, and a list can hide one (#176).
+        _ if group_has_no_process(pid) => return Ok(false),
         _ => return Err("fairq cannot list its members".to_string()),
     };
     let user = unsafe { libc::geteuid() };
@@ -1002,6 +1009,9 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
         }
     };
 
+    // The attempt is over: a mark that comes after this look can stop only the retries (#336).
+    let over_before_a_kill = reserved && !crate::enforce::was_user_killed(&dir);
+
     // Take the race before the last signals. The timer can no longer start.
     let _ = outcome.compare_exchange(
         RACE_OPEN,
@@ -1118,6 +1128,9 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
         );
         add_fault(&mut status.error, note);
         drops.incomplete = true;
+    }
+    if over_before_a_kill {
+        note_a_kill_of_the_retries(&mut status);
     }
     // Say what fairq removed from the output. `fairq status` and `fairq logs` read
     // this value, so a reader never takes a part of the output for the whole.
@@ -1262,6 +1275,24 @@ fn pause_between_two_attempts(dir: &std::path::Path) {
     }
 }
 
+/// Writes the sentence that the readers know at the END of `error`: another fault stays before it.
+fn note_the_stop_after_the_attempt(status: &mut JobStatus) {
+    let (n, stopped) = (status.attempts, job::STOPPED_BEFORE_THE_NEXT_ATTEMPT);
+    add_fault(
+        &mut status.error,
+        format!("attempt {n} failed, and {stopped}"),
+    );
+}
+
+/// The same for a kill that came once the attempt was over, when only its mark made the job
+/// `killed`: a retry was left, and the attempt's own TERM or KILL gives that state too (#336).
+fn note_a_kill_of_the_retries(status: &mut JobStatus) {
+    let its_own = matches!(status.signal, Some(libc::SIGTERM | libc::SIGKILL));
+    if status.state == JobState::Killed && status.retries_left > 0 && !its_own {
+        note_the_stop_after_the_attempt(status);
+    }
+}
+
 /// Ends a job that a command stopped between two attempts: the state `killed`, the exit code of
 /// the last attempt, and the `--retries` credit of the attempt that did not start given back.
 fn stop_before_the_next_attempt(
@@ -1272,10 +1303,7 @@ fn stop_before_the_next_attempt(
     status.state = JobState::Killed;
     status.finished_at = Some(sys::now_secs());
     status.retries_left += 1;
-    status.error = Some(format!(
-        "attempt {} failed, and a command stopped the job before the next attempt started",
-        status.attempts
-    ));
+    note_the_stop_after_the_attempt(&mut status);
     job::write_status(dir, &status)?;
     log(&format!(
         "job {id}: a command stopped the job between two attempts; no new attempt starts"
@@ -1849,6 +1877,27 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A zombie leader that left nothing: Linux takes a signal for its group and macOS refuses
+    /// it, so there a kill must not write a mark that it takes back (#173).
+    #[test]
+    fn a_zombie_leader_that_left_nothing_is_the_jobs_only_where_it_takes_a_signal() {
+        use std::os::unix::process::CommandExt;
+        let mut leader = std::process::Command::new("true");
+        let mut leader = leader.process_group(0).spawn().unwrap();
+        let pid = leader.id() as i32;
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !sys::process_is_zombie(pid) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let zombie = sys::process_is_zombie(pid);
+        let left = check_what_the_job_left(uuid::Uuid::new_v4(), pid, None, None);
+        leader.wait().unwrap();
+        assert!(zombie, "the leader ended and is not collected");
+        let mac = cfg!(target_os = "macos");
+        let want = [LeftGroup::TheJobs, LeftGroup::Nothing];
+        assert_eq!(left, want[usize::from(mac)]);
+    }
+
     /// The answer must say what fairq CANNOT prove.
     ///
     /// fairq reads the cgroup of its own process, and that counter holds every
@@ -2314,6 +2363,41 @@ mod tests {
             classify(&spec(), None, Some(libc::SIGTERM), true, dir),
             JobState::Timeout
         );
+    }
+
+    /// The supervisor writes, and the readers know, the sentence of the records since #329 (#336).
+    #[test]
+    fn a_stop_between_two_attempts_writes_the_sentence_that_the_readers_know() {
+        let _lock = crate::testutil::env_lock();
+        let dir = job_dir("between");
+        // The writer runs the stop hook of the config: here there is none.
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", dir.to_str().unwrap());
+        let mut status = JobStatus::new(&spec());
+        status.attempts = 1;
+        stop_before_the_next_attempt(status.id, &dir, status).unwrap();
+        let mut stored = job::read_status(&dir).unwrap();
+        let said =
+            "attempt 1 failed, and a command stopped the job before the next attempt started";
+        assert_eq!(stored.error.as_deref(), Some(said));
+        assert!(stored.stopped_between_attempts());
+        stored.state = JobState::Failed;
+        assert!(!stored.stopped_between_attempts(), "another state");
+        stored.state = JobState::Killed;
+        for error in [None, Some("the signal KILL stopped this job".to_string())] {
+            stored.error = error;
+            assert!(!stored.stopped_between_attempts(), "{:?}", stored.error);
+        }
+        // A kill that came once the attempt was over, beside another fault of that attempt.
+        let (usr1, kill) = (libc::SIGUSR1, libc::SIGKILL);
+        for (left, signal, noted) in [(1, usr1, true), (0, usr1, false), (1, kill, false)] {
+            stored.error = Some("its output stayed open".into());
+            (stored.retries_left, stored.signal) = (left, Some(signal));
+            note_a_kill_of_the_retries(&mut stored);
+            assert_eq!(stored.stopped_between_attempts(), noted, "{left} {signal}");
+            let error = stored.error.as_deref().unwrap();
+            assert!(error.starts_with("its output stayed open"), "{error}");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Makes an empty job directory for a test of the classification.

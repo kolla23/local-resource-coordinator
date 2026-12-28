@@ -6,6 +6,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-20: a job record that is a FIFO is refused without a wait for a writer (issue #271).
 // Modified by the local-resource-coordinator fork, 2026-12-23: write_atomic removes its temporary file when the write or the sync of that file fails (issue #195), and logs_dropped.incomplete names a write of the output that failed (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: stopped_between_attempts says that a command stopped the job between two attempts, from the text that the supervisor writes (issue #336).
 //! This module holds the job state that fairq writes to the disk.
 //!
 //! The file `status.json` is the primary record of a job result. The supervisor
@@ -665,7 +666,19 @@ pub struct JobStatus {
     pub tags: Vec<String>,
 }
 
+/// How the `error` of a job ends that a command stopped after an attempt failed (#329).
+pub const STOPPED_BEFORE_THE_NEXT_ATTEMPT: &str =
+    "a command stopped the job before the next attempt started";
+
 impl JobStatus {
+    /// Says that a command stopped the job after an attempt failed and before the next one: no
+    /// signal ended the job then, and `exit_code` and `signal` are that attempt's (#336).
+    pub fn stopped_between_attempts(&self) -> bool {
+        let error = self.error.as_deref();
+        self.state == JobState::Killed
+            && error.is_some_and(|e| e.ends_with(STOPPED_BEFORE_THE_NEXT_ATTEMPT))
+    }
+
     /// The name that fairq SHOWS. See `safe_name`.
     ///
     /// Read the field `name` only to write the record, or to find a job by the

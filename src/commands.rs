@@ -43,6 +43,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-21: with no coordinator, fairq wait --next keeps the id that the disk gave for the start of an id, and reads the other records at its first look only (issue #382).
 // Modified by the local-resource-coordinator fork, 2026-12-23: the notices for a log file that is not complete name both causes, an output that did not close and a write that failed (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: fairq resume and fairq abort say when the pause record was not saved, and give the code 1 (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: fairq run and fairq status name the signal of a failed attempt as that attempt's when a command stopped the job between two attempts (issue #336); the note on the answer of a stop names what the path with one request for each job still refuses (issue #323).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -1533,7 +1534,12 @@ fn print_status(s: &JobStatus, show_env: bool) -> Result<()> {
         println!("exit code: {code}");
     }
     if let Some(sig) = s.signal {
-        println!("signal:    {sig}");
+        // Between two attempts no signal stopped the job: the number is the attempt's (#336).
+        let whose = match s.stopped_between_attempts() {
+            true => " (of the attempt that failed; no signal stopped the job)",
+            false => "",
+        };
+        println!("signal:    {sig}{whose}");
     }
     println!("claim:     {}", claim_text(s));
 
@@ -3705,8 +3711,8 @@ fn stop_many(
 
 /// Writes the answer of a `CancelMany` or a `KillMany`.
 ///
-/// The words and the codes are those of the path that sends one request for
-/// each job, so a script reads the same lines from both.
+/// The words and the codes are those of the path that sends one request for each job. That path
+/// still refuses a stage of a group that stopped before its signal (#323).
 fn report_stop_many(response: Response, worst: &mut i32) -> Result<()> {
     let outcomes = match response {
         Response::Stopped { outcomes } => outcomes,
@@ -7025,6 +7031,11 @@ fn report_run_stop(status: &JobStatus, stopped_here: bool) {
         JobState::Killed if stopped_here => {
             format!("this command stopped the job {id}")
         }
+        // The record keeps the signal of the attempt that failed; none stopped the job (#336).
+        JobState::Killed if status.stopped_between_attempts() => format!(
+            "a command stopped the job {id} before its next attempt started, and this command \
+             did not stop it. Use `fairq status {id}` to read the record."
+        ),
         // Say what the RECORD holds, and no more.
         //
         // The record holds the signal that stopped the job. It does not hold

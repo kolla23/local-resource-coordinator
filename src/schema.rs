@@ -1,5 +1,6 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-23: logs_dropped.incomplete names its second cause, a write of the output that failed (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: the schema of a status says whose signal a job keeps that a command stopped between two attempts (issue #336).
 //! This module holds the JSON Schema for the two formats that fairq publishes.
 //!
 //! An agent reads a schema to write a job file, or to read the `--json` output.
@@ -334,7 +335,7 @@ pub const STATUS: &str = r##"{
     },
     "signal": {
       "type": ["integer", "null"],
-      "description": "The signal number, if a signal stopped the job."
+      "description": "The signal number, if a signal stopped the job. For a job that a command stopped after an attempt failed and before the next one, the signal of that attempt."
     },
     "submitted_at": { "type": "integer", "description": "The submission time, in seconds after the Unix epoch." },
     "started_at": { "type": ["integer", "null"], "description": "The start time, in seconds after the Unix epoch." },

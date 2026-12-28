@@ -14,6 +14,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: the row for 124 names the wait for the start of a pipeline's id, which can end with 121 (issue #271).
 // Modified by the local-resource-coordinator fork, 2026-12-23: the topic on output names the record of a job whose output fairq could not write (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the topics on pause and abort name a pause that fairq could not save (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts (issue #336); the topic on abort says that a job that stopped before its signal is in no list (issue #323).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -1028,10 +1029,11 @@ control character in them with a space.
 FAIRQ_EXIT_CODE is the code of the JOB. It is empty for a job that gave no code
 of its own. A job that answers `fairq kill` with an exit code that is not 0
 keeps that code here, and its state is `killed`. A job that a kill stopped
-between two attempts keeps the code of the attempt that failed, and FAIRQ_SIGNAL
-holds the signal of that attempt, if a signal ended it. Read FAIRQ_STATE
-first: it holds the same word that `fairq status` prints. Run
-`fairq help exit-codes` for the codes of the commands.
+between two attempts, or just after one failed with a retry left, keeps the
+code of that attempt. FAIRQ_SIGNAL is empty for it, because no signal stopped
+the job: the record keeps the signal of that attempt. Read FAIRQ_STATE first: it
+holds the same word that `fairq status` prints. Run `fairq help exit-codes` for
+the codes of the commands.
 
 `on_stop_states` selects the jobs that give a message. The default list holds
 each state of a job that ran, and `expired`: a job that gave up waiting never
@@ -1958,9 +1960,10 @@ two under one lock. No job can start between the pause and the cancel, and
 the cost does not grow with one round trip for each job.
 
 The report counts what the coordinator DID. A job that it could not signal is
-listed with the reason, and the exit code is then 1. The `outside` line counts
-the jobs that wait or operate outside the scope, so you know what the command
-did not touch.
+listed with the reason, and the exit code is then 1. A job that stopped before
+its signal is in no list, because nothing is left to stop. The `outside` line
+counts the jobs that wait or operate outside the scope, so you know what the
+command did not touch.
 
 The scope
 ---------

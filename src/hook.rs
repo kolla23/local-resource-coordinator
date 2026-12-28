@@ -4,6 +4,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-02: run and note open hook.log with O_NOFOLLOW (issue #88).
 // Modified by the local-resource-coordinator fork, 2026-11-14: a failed test of the hook's state sends no signal to its group, and its verdict says so; a debug-only test switch reaps the hook before that test (issue #178).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a command stopped between two attempts (issue #336).
 //! This module runs the command that fairq starts when a job stops.
 //!
 //! The hook is a property of the machine and of the person at it, and not a
@@ -693,7 +694,11 @@ fn variables(dir: &Path, status: &JobStatus) -> Vec<(String, String)> {
         ("FAIRQ_JOB_NAME".into(), crate::job::safe_name(&status.name)),
         ("FAIRQ_STATE".into(), status.state.to_string()),
         ("FAIRQ_EXIT_CODE".into(), text(status.exit_code)),
-        ("FAIRQ_SIGNAL".into(), text(status.signal)),
+        // Between two attempts no signal stopped the job; the record keeps the attempt's (#336).
+        (
+            "FAIRQ_SIGNAL".into(),
+            text(status.signal.filter(|_| !status.stopped_between_attempts())),
+        ),
         (
             "FAIRQ_ELAPSED_SECS".into(),
             status

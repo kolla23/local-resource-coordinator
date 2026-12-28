@@ -19,6 +19,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of an id that another record carries counts as a name, and fairq finds no group in the records (issue #271). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write, and what fairq pause, resume and abort do when they cannot save the pause (issue #166). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-26: what a refused fairq kill changes, and a kill of an attempt that just ended (issue #172). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts, and fairq status says whose signal the record keeps (issue #336); fairq abort lists no job that stopped before its signal (issue #323). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -900,8 +901,9 @@ jobs says so.
 
 The report counts what the coordinator did, and never what the command asked
 for. A job that fairq could not signal is listed with the reason, and the exit
-code is then 1. The `outside` line counts the jobs that wait or operate outside
-the scope. `--json` gives the same fields.
+code is then 1. A job that stopped before its signal is in no list, because
+nothing is left to stop. The `outside` line counts the jobs that wait or operate
+outside the scope. `--json` gives the same fields.
 
 ### The scope
 
@@ -2250,8 +2252,10 @@ variable that holds one, and the hook of that job would not start at all.
 gives for a job that ran to its own end. It is EMPTY for a job that produced no
 code of its own. A job that answers `fairq kill` with an exit code that is not 0
 keeps that code here, and its state is `killed`. A job that a kill stopped between
-two attempts keeps the code of the attempt that failed, and `FAIRQ_SIGNAL` holds
-the signal of that attempt, if a signal ended it. `FAIRQ_STATE` says what
+two attempts, or just after one failed with a retry left, keeps the code of that
+attempt. `FAIRQ_SIGNAL` is empty for it, because no signal stopped the job: the
+record keeps the signal of that attempt, and `fairq status` names it as the
+attempt's. `FAIRQ_STATE` says what
 happened, with the same word that `fairq status` prints. Read `FAIRQ_STATE` first
 and `FAIRQ_EXIT_CODE` after it. See [Exit codes of `fairq run`](#exit-codes-of-fairq-run).
 
