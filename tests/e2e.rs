@@ -22935,6 +22935,7 @@ fn assert_the_first_attempt_was_the_last(
     assert_eq!(s["state"], state, "the state of the job: {s}");
     assert_eq!(s["attempts"], 1, "no new attempt may start: {s}");
     assert_eq!(s["retries_left"], 2, "no `--retries` credit is spent: {s}");
+    assert!(s["error"].is_null(), "the kill met the attempt: {s}");
     assert_eq!(
         (s["exit_code"].as_i64(), s["signal"].as_i64()),
         ended,
@@ -34524,6 +34525,104 @@ fn fairq_run_gives_the_code_of_a_job_that_ends_after_a_refused_kill() {
     assert_eq!(s["state"], "failed", "no signal stopped the job: {s}");
     assert_eq!(out.status.code(), Some(3), "{err}");
     assert!(!err.contains("something stopped the job"), "{err}");
+}
+
+/// A harness whose stop hook writes the state and the signal that it gets.
+#[cfg(unix)]
+fn a_hook_that_writes_the_signal(name: &str) -> Harness {
+    let h = Harness::new(name, ABORT_CONFIG);
+    h.write_config(&format!(
+        "{ABORT_CONFIG}[hooks]\non_stop = [\"sh\", \"-c\", \
+         \"echo $FAIRQ_STATE:$FAIRQ_SIGNAL >> {}\"]\n",
+        h.root.join("hook.txt").display()
+    ));
+    h
+}
+
+/// Stops the retries of a job of `fairq run` once its attempt ended: no reader names that end as
+/// what stopped the job (#336). With `open` the record still names the attempt at the kill.
+#[cfg(unix)]
+fn assert_a_kill_after_an_attempt_is_not_its_signal(h: &Harness, open: bool) {
+    let usr1 = libc::SIGUSR1;
+    let holds = r#"set -m; (for i in $(seq 250); do [ -e "$0" ] || sleep 0.1; done) &"#;
+    for (own, signal) in [("kill -USR1 $$; sleep 60", Some(usr1)), ("exit 3", None)] {
+        let script = format!(
+            "echo the-job-began >&2; {} {own}",
+            if open { holds } else { "" }
+        );
+        let hooks = h.hook_lines().len();
+        let close = h.root.join(format!("close{hooks}"));
+        let gate = close.to_str().unwrap();
+        let job = ["--retries", "1", "--", "bash", "-c", &script, gate];
+        let (child, id, said) = a_fairq_run_that_says(h, &job, "the-job-began");
+        h.until("the attempt ended", FIRST_ANSWER, || {
+            let s = h.status_json(&id);
+            let pid = s["pid"].as_i64().map(|pid| pid as i32);
+            let gone = pid.map(|pid| (unsafe { libc::kill(pid, 0) }) != 0);
+            s["attempts"] == 1 && gone == open.then_some(true)
+        });
+        let kill = h.spawn(&["kill", &id]);
+        let mark = h.job_dir(&id).join("killed-by-user");
+        h.until("the mark of the kill", FIRST_ANSWER, || mark.exists());
+        std::fs::write(&close, "").unwrap();
+        kill.wait_with_output().expect("the kill ends");
+        let out = wait_run(child, "a kill after an attempt");
+        let err = said.whole();
+        h.until("the stop hook wrote", FIRST_ANSWER, || {
+            h.hook_lines().len() > hooks
+        });
+        assert_eq!(out.status.code(), Some(125), "{err}");
+        let run = format!(
+            "fairq: a command stopped the job {id} before its next attempt started, and this \
+             command did not stop it. Use `fairq status {id}` to read the record.\n"
+        );
+        assert!(err.ends_with(&run), "{own}: {err}");
+        assert_eq!(h.hook_lines()[hooks], "killed:", "{own}: the hook");
+        let status = h.ok(&["status", &id, "--no-logs"]);
+        let whose = "(of the attempt that failed; no signal stopped the job)";
+        let line = status.lines().find(|l| l.starts_with("signal:"));
+        let want = signal.map(|n| format!("signal:    {n} {whose}"));
+        assert_eq!(line, want.as_deref(), "{own}: {status}");
+        // The record keeps the signal of the attempt that failed (the decision of #329).
+        let s = h.status_json(&id);
+        assert_eq!(s["signal"].as_i64(), signal.map(i64::from), "{own}: {s}");
+        assert_eq!((&s["attempts"], &s["retries_left"]), (&1.into(), &1.into()));
+    }
+}
+
+/// A kill that comes just after an attempt ended, before the record says so, stops the retries.
+#[test]
+#[cfg(unix)]
+fn a_kill_just_after_an_attempt_ended_is_not_said_to_be_the_signal_of_that_attempt() {
+    let h = a_hook_that_writes_the_signal("runendedsignal");
+    assert_a_kill_after_an_attempt_is_not_its_signal(&h, true);
+}
+
+/// A kill between two attempts stops the job, and no signal did.
+#[test]
+#[cfg(unix)]
+fn a_job_stopped_between_attempts_is_not_said_to_be_stopped_by_the_signal_of_the_last_one() {
+    // The switch exists in a debug build only.
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch for the pause between two attempts");
+        return;
+    }
+    let mut h = a_hook_that_writes_the_signal("runkeptsignal");
+    h.extra_env
+        .push(("FAIRQ_TEST_RETRY_PAUSE_MS".into(), "60000".into()));
+    assert_a_kill_after_an_attempt_is_not_its_signal(&h, false);
+
+    // A kill by a signal keeps its lines: the readers tell the two stops apart.
+    let (plain, _job) = h.running_sleep_job();
+    h.ok(&["kill", &plain]);
+    h.until("the stop hook wrote again", Duration::from_secs(30), || {
+        h.hook_lines().len() == 3
+    });
+    let term = libc::SIGTERM;
+    assert_eq!(h.hook_lines()[2], format!("killed:{term}"), "the hook");
+    let status = h.ok(&["status", &plain, "--no-logs"]);
+    let plain = format!("signal:    {term}");
+    assert!(status.lines().any(|l| l == plain), "{status}");
 }
 
 /// The turns of a coordinator of the test that refuses each stop of a job for its state.

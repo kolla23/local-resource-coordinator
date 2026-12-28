@@ -1029,10 +1029,11 @@ control character in them with a space.
 FAIRQ_EXIT_CODE is the code of the JOB. It is empty for a job that gave no code
 of its own. A job that answers `fairq kill` with an exit code that is not 0
 keeps that code here, and its state is `killed`. A job that a kill stopped
-between two attempts keeps the code of the attempt that failed, and FAIRQ_SIGNAL
-holds the signal of that attempt, if a signal ended it. Read FAIRQ_STATE
-first: it holds the same word that `fairq status` prints. Run
-`fairq help exit-codes` for the codes of the commands.
+between two attempts, or just after one failed with a retry left, keeps the
+code of that attempt. FAIRQ_SIGNAL is empty for it, because no signal stopped
+the job: the record keeps the signal of that attempt. Read FAIRQ_STATE first: it
+holds the same word that `fairq status` prints. Run `fairq help exit-codes` for
+the codes of the commands.
 
 `on_stop_states` selects the jobs that give a message. The default list holds
 each state of a job that ran, and `expired`: a job that gave up waiting never

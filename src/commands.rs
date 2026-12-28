@@ -1534,7 +1534,12 @@ fn print_status(s: &JobStatus, show_env: bool) -> Result<()> {
         println!("exit code: {code}");
     }
     if let Some(sig) = s.signal {
-        println!("signal:    {sig}");
+        // Between two attempts no signal stopped the job: the number is the attempt's (#336).
+        let whose = match s.stopped_between_attempts() {
+            true => " (of the attempt that failed; no signal stopped the job)",
+            false => "",
+        };
+        println!("signal:    {sig}{whose}");
     }
     println!("claim:     {}", claim_text(s));
 
@@ -7026,6 +7031,11 @@ fn report_run_stop(status: &JobStatus, stopped_here: bool) {
         JobState::Killed if stopped_here => {
             format!("this command stopped the job {id}")
         }
+        // The record keeps the signal of the attempt that failed; none stopped the job (#336).
+        JobState::Killed if status.stopped_between_attempts() => format!(
+            "a command stopped the job {id} before its next attempt started, and this command \
+             did not stop it. Use `fairq status {id}` to read the record."
+        ),
         // Say what the RECORD holds, and no more.
         //
         // The record holds the signal that stopped the job. It does not hold

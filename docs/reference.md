@@ -2252,8 +2252,10 @@ variable that holds one, and the hook of that job would not start at all.
 gives for a job that ran to its own end. It is EMPTY for a job that produced no
 code of its own. A job that answers `fairq kill` with an exit code that is not 0
 keeps that code here, and its state is `killed`. A job that a kill stopped between
-two attempts keeps the code of the attempt that failed, and `FAIRQ_SIGNAL` holds
-the signal of that attempt, if a signal ended it. `FAIRQ_STATE` says what
+two attempts, or just after one failed with a retry left, keeps the code of that
+attempt. `FAIRQ_SIGNAL` is empty for it, because no signal stopped the job: the
+record keeps the signal of that attempt, and `fairq status` names it as the
+attempt's. `FAIRQ_STATE` says what
 happened, with the same word that `fairq status` prints. Read `FAIRQ_STATE` first
 and `FAIRQ_EXIT_CODE` after it. See [Exit codes of `fairq run`](#exit-codes-of-fairq-run).
 
