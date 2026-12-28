@@ -12438,6 +12438,46 @@ fn a_kill_of_a_group_and_of_one_job_gives_each_its_own_rule() {
     );
 }
 
+/// `fairq kill` gives each name its own lines when names that fairq does not know stand before,
+/// between and after a group and one job: an unknown name takes no line of another (#327).
+#[test]
+fn a_kill_of_unknown_names_beside_a_group_and_a_job_gives_each_name_its_own_lines() {
+    let h = Harness::new("killunknown", ABORT_CONFIG);
+    let one = h.submit(&["submit", "--cpu", "1", "--", "sleep", "60"]);
+    h.until("the job operates", Duration::from_secs(30), || {
+        h.has_started(&one) && h.status_json(&one)["pid"].as_i64().is_some()
+    });
+    let pipeline = h.root.join("two.toml");
+    std::fs::write(
+        &pipeline,
+        "[[jobs]]\nname = \"first\"\ncommand = [\"true\"]\n\n\
+         [[jobs]]\nname = \"second\"\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    // The job holds the one core, so both stages wait.
+    let group = h.ok(&["pipeline", pipeline.to_str().unwrap()]);
+    let text = h.ok(&["list", "--group", &group, "--json"]);
+    let jobs: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    let stages: Vec<&str> = jobs.iter().map(|j| j["id"].as_str().unwrap()).collect();
+    assert_eq!(stages.len(), 2, "{text}");
+
+    let out = h.fairq(&["kill", "nosuch1", &group, "nosuch2", &one, "nosuch3"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{} left the queue\n{} left the queue\n{one} received the kill\n",
+            stages[0], stages[1]
+        )
+    );
+    let unknown =
+        |n: u8| format!("fairq: there is no job or pipeline with the id or the name `nosuch{n}`\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        [unknown(1), unknown(2), unknown(3)].concat()
+    );
+    assert_eq!(out.status.code(), Some(127));
+}
+
 /// `fairq cancel` reads each name at its turn: a group named after one of its stages, or named
 /// twice, finds the stage that an earlier name took out of the queue, and says that it stopped.
 #[test]
