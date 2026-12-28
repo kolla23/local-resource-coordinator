@@ -4,6 +4,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-11-19: code_for_a_fault holds the exit code rule of main, so a command that reports its own fault uses the same rule (issues #213, #218 and #219).
 // Modified by the local-resource-coordinator fork, 2026-11-30: a comment gives the words of 121 as the help has them (issue #289).
+// Modified by the local-resource-coordinator fork, 2026-12-28: main sets SIGCHLD to its default, so a fairq that starts with it ignored keeps the results of its children (issue #180).
 //! fairq — shared admission control for independent local agents.
 //!
 //! fairq is a job queue for long tasks on a local machine. It controls the
@@ -139,6 +140,9 @@ fn main() {
     // fault in fairq. Every other tool in a pipe stops in silence.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        // A parent can hand on SIGCHLD as ignored: the system then collects each child itself, and
+        // the wait for a job, a hook or a program loses its result (#180).
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
     }
 
     let code = match run() {
