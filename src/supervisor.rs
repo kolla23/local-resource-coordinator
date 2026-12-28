@@ -570,6 +570,8 @@ fn collected_group(
     }
     let members = match sys::group_members(pid) {
         Some(members) if !members.is_empty() => members,
+        // No member came: only a group that is gone holds nothing, and a list can hide one (#176).
+        _ if group_has_no_process(pid) => return Ok(false),
         _ => return Err("fairq cannot list its members".to_string()),
     };
     let user = unsafe { libc::geteuid() };

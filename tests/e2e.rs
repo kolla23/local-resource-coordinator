@@ -4117,6 +4117,84 @@ fn a_kill_leaves_alone_a_collected_leaders_group_it_cannot_verify() {
     );
 }
 
+/// `fairq kill` says that a job has no process when its group is gone once no member of it is
+/// listed, and keeps its refusal while the group lives beside an empty list (#176).
+#[test]
+#[cfg(unix)]
+fn a_kill_says_no_process_when_the_group_empties_before_its_members_are_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    // This `ps` ends the group that the file names and lists once no list names a member: macOS
+    // lists a killed member until its parent collects it, and refuses the probe of its group.
+    let ends = "kill -9 -$n; while kill -0 -$n 2>/dev/null || \
+                \"$real\" -A -o pgid= | grep -q -x \" *$n\"; do sleep 0.05; done";
+    for (how, before, list) in [
+        ("killemptied", ends, ""),
+        ("killnolist", ends, "exit 1"),
+        ("killhidden", "", "exit 0"),
+    ] {
+        let mut h = Harness::with_default_config(how);
+        // Linux lists the members from /proc; a debug build lists them as macOS does on request.
+        if cfg!(target_os = "linux") {
+            if !cfg!(debug_assertions) {
+                eprintln!(
+                    "skipped: a release build has no test switch to list the members with ps"
+                );
+                return;
+            }
+            let by_ps = ("FAIRQ_TEST_MEMBERS_BY_PS".into(), "1".into());
+            h.extra_env.push(by_ps);
+        }
+        let (bin, group) = (h.root.join("bin"), h.root.join("group"));
+        let scanned = h.root.join("scanned");
+        let path = std::env::var("PATH").unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = std::env::split_paths(&path)
+            .map(|dir| dir.join("ps"))
+            .find(|ps| ps.is_file())
+            .expect("a ps on the PATH");
+        let script = format!(
+            "#!/bin/sh\nreal='{}'\nif [ -s '{g}' ]; then n=$(cat '{g}'); {before}\n\
+             echo $n >> '{s}'; {list}\nfi\nexec \"$real\" \"$@\"\n",
+            real.display(),
+            g = group.display(),
+            s = scanned.display()
+        );
+        std::fs::write(bin.join("ps"), script).unwrap();
+        std::fs::set_permissions(bin.join("ps"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        h.extra_env
+            .push(("PATH".into(), format!("{}:{path}", bin.display())));
+
+        let (id, _job) = h.running_sleep_job();
+        let (leader, token, sleep) = a_collected_leaders_group();
+        h.plant_in_status(&id, |v| {
+            v["pid"] = serde_json::Value::from(leader);
+            v["pid_start_token"] = serde_json::Value::from(token);
+        });
+        Harness::assert_a_collected_leaders_group(leader, sleep.0);
+        std::fs::write(&group, leader.to_string()).unwrap();
+
+        let out = h.fairq(&["kill", &id, "--signal", "KILL"]);
+        std::fs::remove_file(&group).unwrap();
+        assert!(scanned.exists(), "{how}: the member scan ran this ps");
+        let lines = h.refusal_lines();
+        if how == "killhidden" {
+            assert!(Harness::runs(sleep.0), "{how}: the group got no signal");
+            assert_unconfirmed_reply(&out, &id, RECORDED_NO_KILL);
+            assert!(
+                lines.len() == 1 && lines[0].ends_with(": fairq cannot list its members"),
+                "{how}: one refusal line, for a list that names no member: {lines:?}"
+            );
+            continue;
+        }
+        assert_no_process_reply(&out);
+        assert!(kill_said(&out).contains(RECORDED_NO_KILL), "{how}: {out:?}");
+        assert!(
+            lines.is_empty(),
+            "{how}: no group was left alone: {lines:?}"
+        );
+    }
+}
+
 /// `fairq kill` leaves alone group N when the job's leader runs with the recorded start but has
 /// moved to another group, says so, and the coordinator log says why (#163).
 #[test]
