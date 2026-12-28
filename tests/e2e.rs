@@ -23420,6 +23420,148 @@ fn a_kill_of_many_jobs_signals_each_before_it_waits_for_one() {
     }
 }
 
+/// Holds `command` at its kill of one of two jobs, lets the other end by itself, then lets go.
+/// Gives what it said, the held job and the one that ended; `None` in a build with no switch.
+#[cfg(unix)]
+fn a_stop_that_meets_a_job_that_ended(
+    name: &str,
+    script: &str,
+    command: &[&str],
+) -> Option<(Output, String, String)> {
+    let two = ABORT_CONFIG.replacen("cpu = \"1\"", "cpu = \"2\"", 1);
+    let mut h = Harness::new(name, &two);
+    let gate = hold_a_kill_before_its_mark(&mut h)?;
+    let (group, jobs) = jobs_told_to_end(&h, "0", script, "0\n1\n");
+    let command: Vec<String> = command.iter().map(|a| a.replace("GROUP", &group)).collect();
+    let command: Vec<&str> = command.iter().map(String::as_str).collect();
+    // The command holds one job, after it read that both operate.
+    let stop = h.spawn(&command);
+    let holds = |(id, _): &(String, i32)| {
+        let line = format!("job {id}: fairq holds the kill before its mark");
+        !h.log_lines(&line).is_empty()
+    };
+    h.until("the coordinator holds the kill", FIRST_ANSWER, || {
+        jobs.iter().any(holds)
+    });
+    let first = jobs.iter().position(holds).unwrap();
+    let ((held, _), (ends, pid)) = (&jobs[first], &jobs[1 - first]);
+    std::fs::write(h.root.join(format!("end{}", 1 - first)), "").unwrap();
+    h.until("the other job ends", FIRST_ANSWER, || match name {
+        n if n.ends_with("unrecorded") => (unsafe { libc::kill(*pid, 0) }) != 0,
+        _ => h.state_of(ends) == "completed",
+    });
+    std::fs::write(&gate, "").unwrap();
+    let out = stop.wait_with_output().expect("the command ends");
+    std::fs::write(h.root.join("close"), "").unwrap();
+    Some((out, held.clone(), ends.clone()))
+}
+
+/// The two ways a job ends by itself under a stop that already read it as one that operates:
+/// its record names the end, or its leader ended and its record still says `running`.
+#[cfg(unix)]
+const ENDS_BY_ITSELF: [(&str, &str); 2] = [
+    (
+        "recorded",
+        r#"until [ -e "$0/end$2" ]; do sleep 0.1; done; exit 0"#,
+    ),
+    ("unrecorded", ENDS_WITH_ITS_OUTPUT_OPEN),
+];
+
+/// `fairq kill $GROUP` takes a stage that ends by itself between the read of the group and its
+/// own signal as one that already stopped, and gives the code 0 (#323).
+#[test]
+#[cfg(unix)]
+fn a_kill_of_a_group_accepts_a_stage_that_ends_before_its_signal() {
+    let mut wrong = Vec::new();
+    for (how, script) in ENDS_BY_ITSELF {
+        let name = format!("killstageends{how}");
+        let Some((out, held, ends)) =
+            a_stop_that_meets_a_job_that_ended(&name, script, &["kill", "GROUP"])
+        else {
+            return;
+        };
+        let want = format!("{held} received the kill\n{ends} already stopped\n");
+        let said = String::from_utf8_lossy(&out.stdout);
+        if out.status.code() != Some(0) || said != want || !out.stderr.is_empty() {
+            let code = out.status.code();
+            wrong.push(format!("{how}: {code:?}: {}", kill_said(&out)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `fairq kill $GROUP` and `fairq abort` keep their refusal and the code 1 for a job that fairq
+/// cannot confirm, while its group lives or its leader runs in another one (#323).
+#[test]
+#[cfg(unix)]
+fn a_kill_of_a_group_keeps_the_refusal_for_a_stage_it_cannot_confirm() {
+    let waits = r#"until [ -e "$0/end$2" ]; do sleep 0.1; done"#;
+    for (how, script) in [
+        ("collected", waits),
+        ("held", waits),
+        ("left", LEAVES_ITS_GROUP),
+    ] {
+        let h = Harness::new(&format!("killstage{how}"), ABORT_CONFIG);
+        let (group, id, pid) = a_job_told_to_end(&h, "0", script);
+        let _job = Leftover(pid);
+        let (leader, runs) = match how {
+            "collected" => {
+                let (leader, _, sleep) = a_collected_leaders_group();
+                (leader, sleep)
+            }
+            _ => (pid, Leftover(pid)),
+        };
+        if how == "left" {
+            std::fs::write(h.root.join("end0"), "").unwrap();
+            h.until("the leader leaves its group", FIRST_ANSWER, || {
+                (unsafe { libc::getpgid(pid) }) != pid
+            });
+        }
+        // Another start than the process shows: fairq cannot say whose process it is.
+        let later = Harness::start_token(runs.0).expect("a start token") + 1;
+        h.plant_in_status(&id, |v| {
+            v["pid"] = serde_json::Value::from(leader);
+            v["pid_start_token"] = serde_json::Value::from(later);
+        });
+
+        let out = h.fairq(&["kill", &group]);
+        let abort = h.fairq(&["abort", "--all"]);
+        assert!(Harness::runs(runs.0), "{how}: no signal");
+        match how {
+            "collected" => assert_unconfirmed_reply(&out, &id, RECORDED_NO_KILL),
+            _ => assert_no_process_reply(&out),
+        }
+        let said = kill_said(&out) + &kill_said(&abort);
+        let codes = (out.status.code(), abort.status.code());
+        assert_eq!(codes, (Some(1), Some(1)), "{how}: {said}");
+        assert!(out.stdout.is_empty(), "{how}: no line of a stop: {said}");
+        assert!(said.contains("not stopped: 1 job"), "{how}: {said}");
+    }
+}
+
+/// `fairq abort` does not list a job as not stopped, and gives the code 0, when the job ends by
+/// itself between the read of the scope and its own signal (#323).
+#[test]
+#[cfg(unix)]
+fn an_abort_leaves_out_a_job_that_ends_before_its_signal() {
+    let mut wrong = Vec::new();
+    for (how, script) in ENDS_BY_ITSELF {
+        let name = format!("abortjobends{how}");
+        let Some((out, _, ends)) =
+            a_stop_that_meets_a_job_that_ended(&name, script, &["abort", "--all"])
+        else {
+            return;
+        };
+        let said = String::from_utf8_lossy(&out.stdout);
+        let one = said.contains("signalled: 1 job received the kill");
+        if out.status.code() != Some(0) || !one || said.contains(&ends) {
+            let code = out.status.code();
+            wrong.push(format!("{how}: {code:?}: {}", kill_said(&out)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A kill that meets a job whose last attempt ended is refused with "has no process" and changes
 /// nothing: the job ends `failed` with its own code (#172).
 #[test]

@@ -9,6 +9,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-18: fairq run reads STARTING_WAIT (issue #360).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the answer to an abort says when its pause was not saved (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-26: a kill that fairq refuses leaves no mark of its own and says what it changed; a kill of an attempt that just ended, with a retry left, stops the retries (issue #172).
+// Modified by the local-resource-coordinator fork, 2026-12-27: a try of a kill says when the job was over, and not by this kill: fairq kill of a group takes such a stage as one that already stopped, and fairq abort leaves it out of its list (issue #323).
 //! This module stops jobs and deletes job records.
 //!
 //! fairq signals the process group of a job, and not the first process only. A
@@ -59,6 +60,22 @@ pub fn kill(coord: &Arc<Coordinator>, id: uuid::Uuid, signal: i32, grace_secs: u
     signal_each(coord, one, signal, grace_secs, |()| false)
         .remove(0)
         .2
+        .answer
+}
+
+/// What one try of a kill gives. `ended`: the job is over, and not by this kill, so a stage of a
+/// named group needs nothing (#323). The end can be its own, or that of another command.
+#[derive(Debug)]
+struct Tried {
+    answer: Response,
+    ended: bool,
+}
+
+impl From<Response> for Tried {
+    fn from(answer: Response) -> Self {
+        let ended = false;
+        Tried { answer, ended }
+    }
 }
 
 /// One try of a kill, with no wait. `again` turns true when this kill wrote its mark for the
@@ -69,7 +86,7 @@ fn try_to_kill(
     signal: i32,
     grace_secs: u64,
     again: &mut bool,
-) -> Response {
+) -> Tried {
     let asked = std::mem::take(again);
     let (pid, pid_start, pid_ns, retries_left) = 'record: {
         let mut state = coord.state.lock().unwrap();
@@ -85,6 +102,7 @@ fn try_to_kill(
                     ErrorKind::NoSuchJob,
                     format!("there is no job with the id {id}"),
                 )
+                .into()
             }
         };
 
@@ -94,6 +112,7 @@ fn try_to_kill(
                     ErrorKind::WrongState,
                     format!("the job {id} waits in the queue. Use `fairq cancel {id}`."),
                 )
+                .into()
             }
             s if s.is_terminal() => return stopped(id, s, asked),
             _ => {}
@@ -114,6 +133,7 @@ fn try_to_kill(
                     ErrorKind::WrongState,
                     format!("the job {id} starts now. Try the command again."),
                 )
+                .into()
             }
             None => {}
         }
@@ -123,7 +143,7 @@ fn try_to_kill(
         if !asked {
             let _turn = the_turn_of_a_kill(id);
             if let Err(refusal) = record_the_kill(id) {
-                return *refusal;
+                return (*refusal).into();
             }
         }
         *again = true;
@@ -134,7 +154,8 @@ fn try_to_kill(
                  fairq waits. fairq recorded the kill. Read `fairq status {id}`, and run the \
                  command again if the job operates."
             ),
-        );
+        )
+        .into();
     };
 
     let pid_ns = pid_ns.as_ref().map(|(ns, init)| (ns.as_str(), *init));
@@ -143,7 +164,7 @@ fn try_to_kill(
     let stops_the_retries = |why| why != Unsignalled::TheLeaderLeft && retries_left > 0;
     if !asked {
         match refusal_before_the_first_signal(id, pid, pid_start, pid_ns) {
-            Some(why) if !stops_the_retries(why) => return refused(id, why, false),
+            Some(why) if !stops_the_retries(why) => return refused(id, pid, why, false),
             Some(_) => {}
             None => {
                 #[cfg(debug_assertions)]
@@ -164,7 +185,7 @@ fn try_to_kill(
     let turn = the_turn_of_a_kill(id);
     let made = match record_the_kill(id) {
         Ok(made) => made,
-        Err(refusal) => return *refusal,
+        Err(refusal) => return (*refusal).into(),
     };
     // The pid was read before the mark, and its attempt can be over: ask the attempt that runs now.
     if !asked && another_attempt_came(id, pid, pid_start) {
@@ -188,7 +209,8 @@ fn try_to_kill(
                 return Response::error(
                     ErrorKind::Internal,
                     format!("fairq could not signal the job {id}: {e}{and}"),
-                );
+                )
+                .into();
             }
             Err((gone, _)) => gone,
         };
@@ -199,7 +221,7 @@ fn try_to_kill(
         let stays = end_with_no_signal(id, made, recorded, turn);
         // After this kill's mark, the record says how an attempt that ended did end (#329).
         *again = recorded && why != Unsignalled::TheLeaderLeft;
-        return refused(id, why, stays);
+        return refused(id, pid, why, stays);
     }
     drop(turn);
 
@@ -238,18 +260,20 @@ fn try_to_kill(
         });
     }
 
-    Response::Ok
+    Response::Ok.into()
 }
 
 /// The answer for a job that stopped: after a kill between two attempts, `killed` is `ok`.
-fn stopped(id: uuid::Uuid, s: JobState, asked: bool) -> Response {
+fn stopped(id: uuid::Uuid, s: JobState, asked: bool) -> Tried {
     if asked && s == JobState::Killed {
-        return Response::Ok;
+        return Response::Ok.into();
     }
-    Response::error(
-        ErrorKind::WrongState,
-        format!("the job {id} stopped. Its state is `{s}`."),
-    )
+    let said = format!("the job {id} stopped. Its state is `{s}`.");
+    let answer = Response::error(ErrorKind::WrongState, said);
+    Tried {
+        answer,
+        ended: true,
+    }
 }
 
 /// The turns of the kills: each writes its mark, checks and signals in the turn of its job. So a
@@ -351,7 +375,7 @@ fn the_job_leads_its_group(pid: i32, pid_start: Option<u64>) -> bool {
 /// Why a kill sends no first signal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unsignalled {
-    /// No process is left in the group of the job.
+    /// fairq finds no process of the job to signal; another one can hold its number.
     NoProcess,
     /// The leader of the job runs, in another group.
     TheLeaderLeft,
@@ -415,7 +439,7 @@ const RECORDED_BUT_RUNS: &str =
 
 /// The refusal of a kill that sent no signal, with what it changed: nothing, or the retries when
 /// it `recorded` itself. Beside the mark of another kill it says nothing of the job (#172).
-fn refused(id: uuid::Uuid, why: Unsignalled, recorded: bool) -> Response {
+fn refused(id: uuid::Uuid, pid: i32, why: Unsignalled, recorded: bool) -> Tried {
     let marked = paths::job_dir(&id).is_ok_and(|dir| crate::enforce::was_user_killed(&dir));
     let stays = match why {
         Unsignalled::TheLeaderLeft if recorded => RECORDED_BUT_RUNS,
@@ -431,9 +455,15 @@ fn refused(id: uuid::Uuid, why: Unsignalled, recorded: bool) -> Response {
         if !recorded {
             log(&format!("job {id} has no process; it stopped already"));
         }
-        no_process(id, stays)
+        // A process that holds the number can be the job, with a start that fairq cannot read: only
+        // a leader and a group that are both gone leave nothing to stop (#323).
+        let gone = !crate::sys::pid_alive(pid) && crate::supervisor::group_has_no_process(pid);
+        Tried {
+            answer: no_process(id, stays),
+            ended: gone && !recorded,
+        }
     } else {
-        unconfirmed(id, stays)
+        unconfirmed(id, stays).into()
     }
 }
 
@@ -960,7 +990,7 @@ fn signal_each<T>(
     signal: i32,
     grace_secs: u64,
     for_a_pid: impl Fn(&T) -> bool,
-) -> Vec<(uuid::Uuid, T, Response)> {
+) -> Vec<(uuid::Uuid, T, Tried)> {
     let mut pending: Vec<_> = jobs.into_iter().map(|(id, t)| (id, t, false)).collect();
     let mut deadline = None;
     let mut answers = Vec::new();
@@ -971,7 +1001,7 @@ fn signal_each<T>(
             let answer = try_to_kill(coord, id, signal, grace_secs, &mut again);
             // Only a job with no pid yet is asked again: a fault of fairq is the answer (#328).
             let no_pid = matches!(
-                answer,
+                answer.answer,
                 Response::Error {
                     kind: ErrorKind::WrongState,
                     ..
@@ -1049,9 +1079,11 @@ pub fn abort(
         continues.extend(plan.running.into_iter().map(|(id, _)| id));
     } else {
         let term = libc::SIGTERM;
-        for (id, name, answer) in signal_each(coord, plan.running, term, grace_secs, |_| true) {
-            match answer {
+        for (id, name, tried) in signal_each(coord, plan.running, term, grace_secs, |_| true) {
+            match tried.answer {
                 Response::Ok => signalled.push(id),
+                // The job was over before its signal, and not by this abort (#323).
+                Response::Error { .. } if tried.ended => {}
                 Response::Error { message, .. } => not_stopped.push(AbortedJob {
                     id,
                     name,
@@ -1187,8 +1219,13 @@ pub fn kill_many(
         ));
         std::thread::sleep(Duration::from_millis(ms));
     }
-    for (id, (n, _), answer) in signalled {
-        lines.insert((n, id), stop_line(id, "signalled", answer));
+    for (id, (n, whole), tried) in signalled {
+        // A stage that was over before its signal is one that already stopped (#323).
+        let line = match whole && tried.ended {
+            true => stop_line(id, "already-stopped", Response::Ok),
+            false => stop_line(id, "signalled", tried.answer),
+        };
+        lines.insert((n, id), line);
     }
 
     // Outside the lock, as `cancel_queued` does it: the write that waits for the disk.
@@ -1643,7 +1680,7 @@ mod tests {
         );
 
         std::fs::create_dir_all(&folder).unwrap();
-        let answer = try_to_kill(&coord, id, libc::SIGTERM, 0, &mut false);
+        let answer = try_to_kill(&coord, id, libc::SIGTERM, 0, &mut false).answer;
         assert!(
             matches!(&answer, Response::Error { message, kind: ErrorKind::WrongState }
                 if message.contains("is between two attempts")),
@@ -1685,7 +1722,7 @@ mod tests {
             "the mark that the kill wrote again stays"
         );
         job::write_status(&folder, &ended).unwrap();
-        let answer = try_to_kill(&coord, id, libc::SIGTERM, 0, &mut again);
+        let answer = try_to_kill(&coord, id, libc::SIGTERM, 0, &mut again).answer;
         assert!(matches!(answer, Response::Ok) && !again, "{answer:?}");
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1720,7 +1757,7 @@ mod tests {
         let (_lock, _var, dir) = isolated_state();
         let (_coord, id, folder) = a_job_with_no_pid(JobState::Running, 1);
         let promises = |why| {
-            let answer = format!("{:?}", refused(id, why, false));
+            let answer = format!("{:?}", refused(id, 0, why, false));
             answer.contains("its `--retries`")
         };
         let each = [TheLeaderLeft, Unverified, NoProcess];
@@ -1735,7 +1772,7 @@ mod tests {
         assert!(!each.into_iter().any(promises), "beside a mark");
         // A kill that recorded itself while the job runs in another group says both facts.
         let both = "The job keeps running. fairq recorded the kill, so no new attempt starts.";
-        assert!(format!("{:?}", refused(id, TheLeaderLeft, true)).contains(both));
+        assert!(format!("{:?}", refused(id, 0, TheLeaderLeft, true)).contains(both));
         // Root may write in a folder with the mode 500, so only another user sees the fault.
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
         let told = end_with_no_signal(id, true, false, the_turn_of_a_kill(id));
@@ -1747,6 +1784,43 @@ mod tests {
         let told = end_with_no_signal(id, true, false, the_turn_of_a_kill(id));
         let stays = crate::enforce::was_user_killed(&folder);
         assert!(!told && !stays, "the mark went");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Only a job that is over, and not by this kill, counts as ended: every other refusal stays
+    /// a refusal for a stage of a named group too (#323).
+    #[test]
+    fn only_a_job_that_is_over_without_this_kill_counts_as_ended() {
+        use std::os::unix::process::CommandExt;
+        use Unsignalled::{NoProcess, TheLeaderLeft, Unverified};
+        let (_lock, _var, dir) = isolated_state();
+        let (_coord, id, _folder) = a_job_with_no_pid(JobState::Running, 1);
+        let collected = |script| {
+            let mut leader = std::process::Command::new("sh");
+            let leader = leader.args(["-c", script]).process_group(0);
+            let mut leader = leader.spawn().unwrap();
+            leader.wait().unwrap();
+            leader.id() as i32
+        };
+        let (gone, left) = (collected("exit 0"), collected("sleep 30 &"));
+        let runs = std::process::id() as i32;
+        let each = [
+            (refused(id, gone, NoProcess, false), true),
+            (refused(id, left, NoProcess, false), false),
+            (refused(id, runs, NoProcess, false), false),
+            (refused(id, gone, NoProcess, true), false),
+            (refused(id, gone, TheLeaderLeft, false), false),
+            (refused(id, gone, Unverified, false), false),
+        ];
+        unsafe { libc::killpg(left, libc::SIGKILL) };
+        for (n, (tried, ended)) in each.iter().enumerate() {
+            assert_eq!(tried.ended, *ended, "{n}: {tried:?}");
+        }
+        // Beside the mark of this kill too, only `killed` is its own work.
+        for &s in JobState::ALL.iter().filter(|s| s.is_terminal()) {
+            let ended = [false, true].map(|asked| stopped(id, s, asked).ended);
+            assert_eq!(ended, [true, s != JobState::Killed], "{s}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1872,7 +1946,7 @@ mod tests {
             let turn = the_turn_of_a_kill(uuid::Uuid::from_bytes(whose));
             let (done, answer) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                done.send(try_to_kill(&coord, id, libc::SIGTERM, 0, &mut false))
+                done.send(try_to_kill(&coord, id, libc::SIGTERM, 0, &mut false).answer)
                     .ok()
             });
             let limit = Duration::from_millis(if own { 500 } else { 10_000 });

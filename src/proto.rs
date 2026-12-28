@@ -3,6 +3,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-08: the note on `signalled` names a job stopped between two attempts (issue #329).
 // Modified by the local-resource-coordinator fork, 2026-12-14: the field `owned` of Submit (issue #347).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the answers to a resume and to an abort say why the pause file was not written (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: the note on `not_stopped` leaves out a job that stopped before its signal (issue #323).
 //! This module defines the messages between the CLI and the coordinator.
 //!
 //! Each message is one JSON object on one line. This format is simple to read
@@ -640,7 +641,8 @@ pub enum Response {
         not_cancelled: Vec<AbortedJob>,
         /// The jobs that received the kill: the signal TERM, or a stop between two attempts.
         signalled: Vec<uuid::Uuid>,
-        /// The jobs that operated and that the request could not signal.
+        /// The jobs that operated and that the request could not signal. A job that stopped
+        /// before its signal is in no list (#323).
         not_stopped: Vec<AbortedJob>,
         /// The jobs that operate and that the request left alone, because it
         /// asked for `keep_running`.

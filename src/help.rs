@@ -14,6 +14,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: the row for 124 names the wait for the start of a pipeline's id, which can end with 121 (issue #271).
 // Modified by the local-resource-coordinator fork, 2026-12-23: the topic on output names the record of a job whose output fairq could not write (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the topics on pause and abort name a pause that fairq could not save (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts (issue #336); the topic on abort says that a job that stopped before its signal is in no list (issue #323).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -1958,9 +1959,10 @@ two under one lock. No job can start between the pause and the cancel, and
 the cost does not grow with one round trip for each job.
 
 The report counts what the coordinator DID. A job that it could not signal is
-listed with the reason, and the exit code is then 1. The `outside` line counts
-the jobs that wait or operate outside the scope, so you know what the command
-did not touch.
+listed with the reason, and the exit code is then 1. A job that stopped before
+its signal is in no list, because nothing is left to stop. The `outside` line
+counts the jobs that wait or operate outside the scope, so you know what the
+command did not touch.
 
 The scope
 ---------

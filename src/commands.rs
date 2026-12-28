@@ -43,6 +43,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-21: with no coordinator, fairq wait --next keeps the id that the disk gave for the start of an id, and reads the other records at its first look only (issue #382).
 // Modified by the local-resource-coordinator fork, 2026-12-23: the notices for a log file that is not complete name both causes, an output that did not close and a write that failed (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: fairq resume and fairq abort say when the pause record was not saved, and give the code 1 (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: fairq run and fairq status name the signal of a failed attempt as that attempt's when a command stopped the job between two attempts (issue #336); the note on the answer of a stop names what the path with one request for each job still refuses (issue #323).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -3705,8 +3706,8 @@ fn stop_many(
 
 /// Writes the answer of a `CancelMany` or a `KillMany`.
 ///
-/// The words and the codes are those of the path that sends one request for
-/// each job, so a script reads the same lines from both.
+/// The words and the codes are those of the path that sends one request for each job. That path
+/// still refuses a stage of a group that stopped before its signal (#323).
 fn report_stop_many(response: Response, worst: &mut i32) -> Result<()> {
     let outcomes = match response {
         Response::Stopped { outcomes } => outcomes,

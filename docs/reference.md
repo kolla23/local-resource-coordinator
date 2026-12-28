@@ -19,6 +19,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-20: with no coordinator, the start of an id that another record carries counts as a name, and fairq finds no group in the records (issue #271). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write, and what fairq pause, resume and abort do when they cannot save the pause (issue #166). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-26: what a refused fairq kill changes, and a kill of an attempt that just ended (issue #172). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts, and fairq status says whose signal the record keeps (issue #336); fairq abort lists no job that stopped before its signal (issue #323). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -900,8 +901,9 @@ jobs says so.
 
 The report counts what the coordinator did, and never what the command asked
 for. A job that fairq could not signal is listed with the reason, and the exit
-code is then 1. The `outside` line counts the jobs that wait or operate outside
-the scope. `--json` gives the same fields.
+code is then 1. A job that stopped before its signal is in no list, because
+nothing is left to stop. The `outside` line counts the jobs that wait or operate
+outside the scope. `--json` gives the same fields.
 
 ### The scope
 
