@@ -19,6 +19,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-20: the debug-only switch before kill_what_the_job_left's check holds it until a file is there, for at most 60 s, in place of a pause (issue #357).
 // Modified by the local-resource-coordinator fork, 2026-12-22: a debug-only switch holds stop_process_group at the last check of its TERM grace until a file is there, for at most 60 s, for the tests (issue #215).
 // Modified by the local-resource-coordinator fork, 2026-12-23: the lines for stderr go through daemon::say, log_without_panic is gone, since daemon::log ignores a failed write, and a write of the output that failed is named in the record (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-27: a group with no member listed is asked once more, and one that is gone holds nothing (issue #176); the zombie leader's start is read with its group (issue #173); the text of a stop between two attempts comes from job.rs, and a kill that comes once an attempt failed writes it too (issue #336).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -456,8 +457,12 @@ pub(crate) fn check_what_the_job_left(
     recorded_start: Option<u64>,
     recorded_ns: Option<(&str, u64)>,
 ) -> LeftGroup {
-    if sys::zombie_group_leader(pid) && sys::same_process_start(pid, recorded_start) {
-        return LeftGroup::TheJobs;
+    if sys::zombie_group_leader(pid, recorded_start) {
+        // macOS refuses each signal for a group of zombies alone: the job left nothing (#173).
+        return match unsafe { libc::killpg(pid, 0) } {
+            0 => LeftGroup::TheJobs,
+            _ => LeftGroup::Nothing,
+        };
     }
     // Pid N held (0 or EPERM) is the zombie case or another process, never a collected leader.
     if pid <= 0 || unsafe { libc::kill(pid, 0) } == 0 || !last_error_is(libc::ESRCH) {
@@ -1847,6 +1852,27 @@ mod tests {
         assert_eq!(stored.state, JobState::Queued);
         assert_eq!(stored.supervisor_pid, None);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A zombie leader that left nothing: Linux takes a signal for its group and macOS refuses
+    /// it, so there a kill must not write a mark that it takes back (#173).
+    #[test]
+    fn a_zombie_leader_that_left_nothing_is_the_jobs_only_where_it_takes_a_signal() {
+        use std::os::unix::process::CommandExt;
+        let mut leader = std::process::Command::new("true");
+        let mut leader = leader.process_group(0).spawn().unwrap();
+        let pid = leader.id() as i32;
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !sys::process_is_zombie(pid) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let zombie = sys::process_is_zombie(pid);
+        let left = check_what_the_job_left(uuid::Uuid::new_v4(), pid, None, None);
+        leader.wait().unwrap();
+        assert!(zombie, "the leader ended and is not collected");
+        let mac = cfg!(target_os = "macos");
+        let want = [LeftGroup::TheJobs, LeftGroup::Nothing];
+        assert_eq!(left, want[usize::from(mac)]);
     }
 
     /// The answer must say what fairq CANNOT prove.

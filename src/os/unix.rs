@@ -191,10 +191,39 @@ pub fn job_pid_alive(pid: i32) -> bool {
     unsafe { libc::getpgid(pid) == pid && !process_is_zombie(pid) }
 }
 
-/// Says yes for a zombie that still leads its process group: its pid, and so the group id, stay
-/// reserved until its parent collects it (#97).
-pub fn zombie_group_leader(pid: i32) -> bool {
-    pid > 0 && process_is_zombie(pid) && unsafe { libc::getpgid(pid) } == pid
+/// Says yes for a zombie with the `recorded` start that still leads its process group: its pid,
+/// and so the group id, stay reserved until its parent collects it (#97).
+pub fn zombie_group_leader(pid: i32, recorded: Option<u64>) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // macOS: `getpgid` finds no zombie, and a look with `arg` 0 gives no start of one (#173).
+    #[cfg(target_os = "macos")]
+    {
+        info_of_a_zombie_too(pid).is_some_and(|info| {
+            let start = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
+            info.pbi_status == libc::SZOMB
+                && info.pbi_pgid as i32 == pid
+                && recorded.is_none_or(|recorded| recorded == start)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        process_is_zombie(pid)
+            && unsafe { libc::getpgid(pid) } == pid
+            && same_process_start(pid, recorded)
+    }
+}
+
+/// What macOS says of a process or of a zombie: XNU looks up a zombie for this flavor only
+/// when `arg` is nonzero.
+#[cfg(target_os = "macos")]
+fn info_of_a_zombie_too(pid: i32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let to = info.as_mut_ptr().cast();
+    let rc = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, to, size) };
+    (rc == size).then(|| unsafe { info.assume_init() })
 }
 
 /// Tests if a process of THIS USER is alive; a zombie is not.
@@ -223,22 +252,8 @@ pub fn process_is_zombie(pid: i32) -> bool {
         }
     }
     #[cfg(target_os = "macos")]
-    {
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // XNU looks up a zombie for this flavor only when `arg` is nonzero.
-        let rc = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                1,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if rc == size {
-            return unsafe { info.assume_init() }.pbi_status == libc::SZOMB;
-        }
+    if let Some(info) = info_of_a_zombie_too(pid) {
+        return info.pbi_status == libc::SZOMB;
     }
     false
 }

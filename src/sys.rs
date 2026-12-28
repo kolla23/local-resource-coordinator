@@ -8,7 +8,7 @@
 // Modified by the local-resource-coordinator fork, 2026-11-03: the two forwarders lose their lint expectation, since the fix calls them; pid_namespace_identity forwards to src/os/ (issue #115).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the test module is last, as clippy 1.101 asks; no item changed.
-// Modified by the local-resource-coordinator fork, 2026-12-27: a test for the start and the group of a zombie group leader (issue #173).
+// Modified by the local-resource-coordinator fork, 2026-12-27: zombie_group_leader takes the recorded start, which macOS shows of a zombie only beside its group (issue #173).
 //! This module reads the machine capacity and the current machine load.
 //! It also holds the process functions that fairq needs.
 //!
@@ -67,8 +67,8 @@ pub fn process_is_zombie(pid: i32) -> bool {
     crate::os::process_is_zombie(pid)
 }
 
-pub fn zombie_group_leader(pid: i32) -> bool {
-    crate::os::zombie_group_leader(pid)
+pub fn zombie_group_leader(pid: i32, recorded: Option<u64>) -> bool {
+    crate::os::zombie_group_leader(pid, recorded)
 }
 
 pub fn same_process_start(pid: i32, recorded: Option<u64>) -> bool {
@@ -382,23 +382,21 @@ mod tests {
             process_is_zombie(pid),
             unsafe { libc::getpgid(pid) } == pid,
             job_pid_alive(pid),
-            zombie_group_leader(pid),
+            zombie_group_leader(pid, None),
         );
         ended.wait().unwrap();
         assert!(zombie, "an ended child that is not collected is a zombie");
-        // Linux keeps the group of a zombie; without that, this test tests nothing there.
+        // Linux shows the group of a zombie to `getpgid`; macOS does not (#173).
         #[cfg(target_os = "linux")]
-        {
-            assert!(leads, "a zombie keeps its process group");
-            assert!(reserved, "a zombie that leads its group reserves it");
-        }
-        let _ = (leads, reserved);
+        assert!(leads, "a zombie keeps its process group");
+        let _ = leads;
+        assert!(reserved, "a zombie that leads its group reserves it");
         assert!(!alive, "a zombie is not a live job");
-        assert!(!zombie_group_leader(-1) && !zombie_group_leader(0));
+        assert!(!zombie_group_leader(-1, None) && !zombie_group_leader(0, None));
     }
 
-    /// A zombie that leads its group shows the start and the group that it had while it ran: a
-    /// kill, reap and recovery signal what it left only then (#173).
+    /// A zombie that leads its group shows the start and the group that it had while it ran, and
+    /// its group takes a signal for what it left: a kill, reap and recovery rest on it (#173).
     #[test]
     fn a_zombie_group_leader_keeps_its_start_and_its_group() {
         use std::os::unix::process::CommandExt;
@@ -415,37 +413,13 @@ mod tests {
         while !process_is_zombie(pid) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let said = |rc: i32| match rc {
-            -1 => std::io::Error::last_os_error().to_string(),
-            rc => rc.to_string(),
-        };
-        let (zombie, ended) = (process_is_zombie(pid), process_start_token(pid));
-        let reserved = zombie_group_leader(pid);
-        #[cfg(target_os = "macos")]
-        let shown = unsafe {
-            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-            let to = (&raw mut info).cast();
-            let rc = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, to, size);
-            let start = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
-            let (status, group) = (info.pbi_status, info.pbi_pgid);
-            format!("{rc} of {size} bytes, status {status}, group {group}, start {start}")
-        };
-        #[cfg(not(target_os = "macos"))]
-        let shown = "not asked";
-        let facts = format!(
-            "pid {pid}, zombie {zombie}, start {ran:?} then {ended:?}, reserved {reserved}, \
-             getpgid {}, kill 0 {}, killpg 0 {}, members {:?}, info with arg 1: {shown}, \
-             killpg KILL {}",
-            said(unsafe { libc::getpgid(pid) }),
-            said(unsafe { libc::kill(pid, 0) }),
-            said(unsafe { libc::killpg(pid, 0) }),
-            group_members(pid),
-            said(unsafe { libc::killpg(pid, libc::SIGKILL) }),
-        );
+        let zombie = process_is_zombie(pid);
+        let leads = [ran, None, ran.map(|t| t + 1)].map(|start| zombie_group_leader(pid, start));
+        let sent = unsafe { libc::killpg(pid, libc::SIGKILL) };
         leader.wait().unwrap();
-        assert!(ran.is_some() && zombie, "{facts}");
-        assert!(ended == ran && reserved, "{facts}");
+        assert!(ran.is_some() && zombie, "start {ran:?}, zombie {zombie}");
+        assert_eq!(leads, [true, true, false], "its start, no start, another");
+        assert_eq!(sent, 0, "the signal reaches what the zombie left");
     }
 
     #[test]

@@ -90,6 +90,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-23: rows for a coordinator and a supervisor that cannot write their log (issue #166), and for a record whose write leaves no temporary file (issue #195).
 // Modified by the local-resource-coordinator fork, 2026-12-25: a row for a ps that lists the processes and does not end (issue #164).
 // Modified by the local-resource-coordinator fork, 2026-12-26: rows for what a refused kill leaves of a job, for a kill of an attempt that just ended, and for a link or a folder at the name of a mark (issues #172, #361, #331).
+// Modified by the local-resource-coordinator fork, 2026-12-27: rows for a group that is gone before its members are listed, for a stage that ends before its signal, for unknown names beside a group, and for what the readers say of a stop between two attempts; the row of a zombie leader runs on macOS (issues #176, #323, #327, #336, #173).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -4021,9 +4022,9 @@ fn a_kill_leaves_alone_what_an_ended_leader_left_when_the_start_time_differs() {
 }
 
 /// `fairq kill` still signals what an ended leader left while the leader is a zombie with the
-/// recorded start (#163).
+/// recorded start (#163); macOS shows that start only beside the zombie's group (#173).
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn a_kill_reaches_what_an_ended_leader_left_when_the_start_time_matches() {
     let h = Harness::with_default_config("killzmatch");
     let (job, _supervisor, leftover) = h.zombie_leader_of_a_running_job();
@@ -6799,7 +6800,7 @@ impl Harness {
                 libc::proc_pidinfo(
                     pid,
                     libc::PROC_PIDTBSDINFO,
-                    0,
+                    1,
                     info.as_mut_ptr().cast(),
                     size,
                 )
