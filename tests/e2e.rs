@@ -91,6 +91,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-25: a row for a ps that lists the processes and does not end (issue #164).
 // Modified by the local-resource-coordinator fork, 2026-12-26: rows for what a refused kill leaves of a job, for a kill of an attempt that just ended, and for a link or a folder at the name of a mark (issues #172, #361, #331).
 // Modified by the local-resource-coordinator fork, 2026-12-27: rows for a group that is gone before its members are listed, for a stage that ends before its signal, for unknown names beside a group, and for what the readers say of a stop between two attempts; the row of a zombie leader runs on macOS (issues #176, #323, #327, #336, #173).
+// Modified by the local-resource-coordinator fork, 2026-12-28: rows for a fairq that starts with SIGCHLD ignored: the results of its jobs and hooks, the answer of version --check, and what a job inherits (issue #180).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -1145,6 +1146,91 @@ fn a_wait_gives_the_exit_code_of_the_job() {
     let h = Harness::with_default_config("pass");
     let id = h.submit(&["submit", "--", TESTJOB, "exit", "42"]);
     assert_eq!(h.fairq(&["wait", &id]).status.code(), Some(42));
+}
+
+/// Runs a command that starts with SIGCHLD ignored, as a parent can hand it on. The first command
+/// of a harness that needs the coordinator starts it, and it gets the same disposition.
+fn fairq_with_sigchld_ignored(h: &Harness, args: &[&str]) -> Output {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = h.command(args);
+    unsafe {
+        cmd.pre_exec(
+            || match libc::signal(libc::SIGCHLD, libc::SIG_IGN) == libc::SIG_ERR {
+                true => Err(std::io::Error::last_os_error()),
+                false => Ok(()),
+            },
+        );
+    }
+    cmd.output().expect("fairq did not start")
+}
+
+/// Submits a job with such a command, and gives the id.
+fn submit_with_sigchld_ignored(h: &Harness, job: &[&str]) -> String {
+    let out = fairq_with_sigchld_ignored(h, &[&["submit", "--"][..], job].concat());
+    assert!(out.status.success(), "the submit failed: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A command that starts with SIGCHLD ignored reads the result of a program that it runs itself
+/// (#180). `fairq version --check` runs `curl` or `wget`, with no coordinator between them.
+#[test]
+fn a_version_check_with_sigchld_ignored_reads_the_answer() {
+    let h = Harness::with_default_config("sigchldcheck");
+    let answer = h.root.join("latest.json");
+    std::fs::write(&answer, r#"{"tag_name": "v9.9.9"}"#).unwrap();
+    h.write_config(&format!(
+        "[peers]\nenabled = false\n[update]\nurl = \"file://{}\"\n",
+        answer.display()
+    ));
+    let out = fairq_with_sigchld_ignored(&h, &["version", "--check", "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let update = &value["update"];
+    assert!(update["error"].is_null(), "{update}");
+    assert_eq!(update["newest"], "9.9.9", "{update}");
+    assert_eq!(out.status.code(), Some(0), "{update}");
+}
+
+/// A fairq that starts with SIGCHLD ignored keeps the results of its jobs and of their stop
+/// hooks (#180): the system collects the children of such a process, and each wait for one fails.
+#[test]
+fn a_start_with_sigchld_ignored_keeps_the_result_of_each_job() {
+    let h = Harness::new(
+        "sigchldresult",
+        "[peers]\nenabled = false\n[budget]\ncpu = \"3\"\n\
+         [defaults]\nmem = \"256MB\"\n[system]\nreserve_mem = \"0\"\nmax_pressure = 100\n\
+         [hooks]\non_stop = [\"true\"]\n",
+    );
+    let first = submit_with_sigchld_ignored(&h, &[TESTJOB, "exit", "3"]);
+    // The coordinator outlives its first command, so a job from a usual process counts too.
+    let second = h.submit(&["submit", "--", TESTJOB, "exit", "3"]);
+    for id in [&first, &second] {
+        let out = h.fairq(&["wait", id]);
+        let record = h.status_json(id);
+        assert_eq!(out.status.code(), Some(3), "{record}");
+        assert_eq!(record["state"], "failed", "{record}");
+        assert_eq!(record["exit_code"], 3, "{record}");
+        assert_eq!(record["attempts"], 1, "{record}");
+        let log = h.job_dir(id).join("supervisor.log");
+        let ran = format!("the stop hook of the job {id} ran in");
+        h.until("the hook's result", Duration::from_secs(30), || {
+            std::fs::read_to_string(&log).is_ok_and(|text| text.contains(&ran))
+        });
+    }
+}
+
+/// A job starts with SIGCHLD at its default, whoever started the coordinator (#180).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_never_starts_with_sigchld_ignored() {
+    let h = Harness::with_default_config("sigchldjob");
+    // Not a shell: some shells set SIGCHLD back themselves, and the job then shows nothing.
+    let id = submit_with_sigchld_ignored(&h, &["grep", "^SigIgn:", "/proc/self/status"]);
+    h.fairq(&["wait", &id]);
+    let said = h.ok(&["logs", &id, "--stdout"]);
+    let mask = said.trim().strip_prefix("SigIgn:").map(str::trim);
+    let mask = u64::from_str_radix(mask.expect("the job gives its mask"), 16).unwrap();
+    assert_eq!(mask & (1 << (libc::SIGCHLD - 1)), 0, "{said}");
 }
 
 /// A job that gives a code that fairq keeps for itself gives the sentinel 97, and

@@ -485,7 +485,7 @@ fn output_within(
     if ended.is_none() {
         let pid = child.id() as i32;
         // Only a child that this process has not collected keeps its pid and its group. One that
-        // the system collected (SIGCHLD ignored) gets no signal: its numbers can be another's.
+        // is collected already gets no signal: its numbers can be another's.
         if is_an_uncollected_child(pid) {
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
