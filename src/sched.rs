@@ -2,6 +2,7 @@
 // Modified by the local-resource-coordinator fork, 2026-10-01: test State gains the config-look fields; the config read takes its clocks before the lock (issue #17).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
 // Modified by the local-resource-coordinator fork, 2026-12-28: a debug-only switch holds the launch of a job after its starting record while a file is there, for at most 60 s, for the tests (issue #395).
+// Modified by the local-resource-coordinator fork, 2026-12-29: an expiry and a skip write the record before anything reads the new state, and a job whose record cannot be written stays queued (issue #340).
 //! This module decides when each job starts.
 //!
 //! The rule is simple: a job starts when the machine has capacity for its
@@ -1278,29 +1279,85 @@ fn depends(state: &crate::daemon::State, id: uuid::Uuid) -> Depends {
     Depends::Ready
 }
 
-/// Marks a job as skipped, because a job that it needed did not succeed.
-fn skip(state: &mut crate::daemon::State, id: uuid::Uuid, reason: String, root: uuid::Uuid) {
+/// Writes the record of a change that the caller just made in memory, under the lock of the queue.
+/// Puts `before` back when the write fails, so no reader sees a state that the disk lacks (#340).
+fn write_or_put_back(
+    state: &mut crate::daemon::State,
+    id: uuid::Uuid,
+    before: crate::job::JobStatus,
+    status: &crate::job::JobStatus,
+) -> Option<std::path::PathBuf> {
+    let (now, kept) = (status.state.as_str(), before.state.as_str());
+    let written = paths::job_dir(&id).and_then(|dir| match job::write_status(&dir, status) {
+        Err(e) if !the_folder_is_gone(&dir) => Err(e),
+        // No record of this job is left that could say otherwise, so the change stays.
+        Err(_) => {
+            log(&format!(
+                "job {id}: its folder is gone, so fairq ends it as `{now}` with no record"
+            ));
+            Ok(dir)
+        }
+        Ok(()) => Ok(dir),
+    });
+    match written {
+        Ok(dir) => {
+            state.unwritten.retain(|(job, _)| *job != id);
+            Some(dir)
+        }
+        Err(e) => {
+            if let Some(job) = state.jobs.get_mut(&id) {
+                job.status = before.into();
+            }
+            // A full disk refuses the log too, so only a line that landed is remembered.
+            if !state.unwritten.contains(&(id, now))
+                && crate::daemon::try_log(&format!(
+                    "job {id}: fairq cannot write its record as `{now}`, so the job stays \
+                     `{kept}` and fairq tries again at each pass: {e:#}"
+                ))
+            {
+                state.unwritten.insert((id, now));
+            }
+            None
+        }
+    }
+}
+
+/// Says if a job's folder does not exist. No other fault says so: behind a folder that fairq
+/// cannot enter, the record can still be there.
+fn the_folder_is_gone(dir: &std::path::Path) -> bool {
+    matches!(std::fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Marks a job as skipped, because a job that it needed did not succeed. Gives `false` when the
+/// job keeps its state.
+fn skip(
+    state: &mut crate::daemon::State,
+    id: uuid::Uuid,
+    reason: String,
+    root: uuid::Uuid,
+) -> bool {
     let Some(job) = state.jobs.get_mut(&id) else {
-        return;
+        return false;
     };
+    let before = job.status.clone();
     job.status.state = JobState::Skipped;
     job.status.finished_at = Some(sys::now_secs());
     job.status.blocked_reason = None;
     job.status.error = Some(reason);
     job.status.caused_by = Some(root);
     let status = job.status.clone();
+    let Some(dir) = write_or_put_back(state, id, before, &status) else {
+        return false;
+    };
     state.queue.retain(|q| *q != id);
-
-    if let Ok(dir) = paths::job_dir(&id) {
-        job::write_status(&dir, &status).ok();
-        // This code holds the lock of the queue, so the hook runs in a thread
-        // of its own. A hook that hangs must never hold the queue.
-        crate::hook::fire_detached(&dir, &status);
-    }
+    // This code holds the lock of the queue, so the hook runs in a thread
+    // of its own. A hook that hangs must never hold the queue.
+    crate::hook::fire_detached(&dir, &status);
     state.publish_changes();
     log(&format!(
         "job {id} did not run, because a job that it needed did not succeed"
     ));
+    true
 }
 
 /// What a job waited for when its queue limit ended.
@@ -1330,9 +1387,9 @@ fn expire(
     waited: u64,
     last_reason: &str,
     cause: Waited,
-) {
+) -> bool {
     let Some(job) = state.jobs.get_mut(&id) else {
-        return;
+        return false;
     };
 
     // A job that is not in the queue must never get this state.
@@ -1343,7 +1400,7 @@ fn expire(
     // `expired` over a job that already operates, and `fairq wait` would report a
     // failure for a job that succeeded.
     if job.status.state != JobState::Queued {
-        return;
+        return false;
     }
 
     // A job that ALREADY RAN must never get this state either.
@@ -1357,10 +1414,11 @@ fn expire(
     // say `expired` and hold a start time and an exit code at the same time.
     // The state alone cannot separate the two cases; the start time can.
     if job.status.started_at.is_some() {
-        return;
+        return false;
     }
 
     let limit = job.spec.max_queue_time.unwrap_or(0);
+    let before = job.status.clone();
     job.status.state = JobState::Expired;
     job.status.finished_at = Some(sys::now_secs());
     // The queue reason goes into the text below, so this field becomes empty: a
@@ -1403,19 +1461,19 @@ fn expire(
         crate::units::format_duration(Duration::from_secs(limit)),
     ));
     let status = job.status.clone();
+    let Some(dir) = write_or_put_back(state, id, before, &status) else {
+        return false;
+    };
     state.queue.retain(|q| *q != id);
-
-    if let Ok(dir) = paths::job_dir(&id) {
-        job::write_status(&dir, &status).ok();
-        // A job that gave up waiting is the case that a person MOST wants to
-        // hear about: nothing ran, and nothing else will say so. This job never
-        // had a supervisor, so the coordinator runs the hook, in a thread of
-        // its own because this code holds the lock of the queue.
-        crate::hook::fire_detached(&dir, &status);
-    }
+    // A job that gave up waiting is the case that a person MOST wants to
+    // hear about: nothing ran, and nothing else will say so. This job never
+    // had a supervisor, so the coordinator runs the hook, in a thread of
+    // its own because this code holds the lock of the queue.
+    crate::hook::fire_detached(&dir, &status);
     log(&format!(
         "job {id} did not start; it waited {waited}s and its queue limit is {limit}s"
     ));
+    true
 }
 
 /// Gives the jobs that waited more time than their limit.
@@ -1770,9 +1828,9 @@ fn choose(state: &mut crate::daemon::State) -> Choice {
     // its own, so nothing else tells the waiters. Measured before this count
     // existed: `fairq wait` on a job whose dependency expired returned at 33.0s
     // with a 3s limit, and on a job whose dependency was cancelled at 31.0s.
-    let mut finished = to_skip.len();
+    let mut finished = 0;
     for (id, reason, root) in to_skip {
-        skip(state, id, reason, root);
+        finished += usize::from(skip(state, id, reason, root));
     }
 
     // Collect the jobs whose record changed, and write each record ONE time.
@@ -1848,8 +1906,7 @@ fn choose(state: &mut crate::daemon::State) -> Choice {
             .and_then(|j| j.status.blocked_reason.clone())
             .unwrap_or_else(|| "the job waited for free capacity".to_string());
         let cause = waits_for.get(&id).copied().unwrap_or(Waited::Capacity);
-        expire(state, id, waited, &reason, cause);
-        finished += 1;
+        finished += usize::from(expire(state, id, waited, &reason, cause));
     }
 
     // Report every change that this pass made: the skipped jobs, the expired
@@ -2534,6 +2591,72 @@ mod tests {
         }
     }
 
+    /// A state directory of one test, with a folder for each job that `add` got: an expiry and a
+    /// skip write the record first. The variable is put back while the lock is held.
+    struct Folders {
+        dir: std::path::PathBuf,
+        _var: crate::testutil::EnvVar,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Folders {
+        fn of(state: &crate::daemon::State) -> Self {
+            let _lock = crate::testutil::env_lock();
+            let name = format!("fairq-sched-test-{}", uuid::Uuid::new_v4());
+            let dir = crate::testutil::temp_dir().join(name);
+            let _var = crate::testutil::EnvVar::set("XDG_STATE_HOME", dir.to_str().unwrap());
+            let folders = Self { dir, _var, _lock };
+            folders.add(state);
+            folders
+        }
+
+        fn add(&self, state: &crate::daemon::State) {
+            for id in state.jobs.keys() {
+                std::fs::create_dir_all(paths::job_dir(id).unwrap()).unwrap();
+            }
+        }
+    }
+
+    impl Drop for Folders {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    /// An expiry ends a job with no record only when the job's folder does not exist (#340): a
+    /// write that fails, and a folder that fairq cannot look at, both leave the job `queued`.
+    #[test]
+    fn an_expiry_ends_a_job_with_no_record_only_when_its_folder_is_gone() {
+        let mut state = state_with(JobState::Queued, Some(60), 61);
+        let _folders = Folders::of(&state);
+        let id = state.queue[0];
+        let dir = paths::job_dir(&id).unwrap();
+        let expires = |state: &mut _| expire(state, id, 61, "a reason", Waited::Capacity);
+        let stays = |state: &crate::daemon::State| {
+            assert_eq!(state.jobs[&id].status.state, JobState::Queued);
+            assert_eq!(state.queue, [id]);
+        };
+
+        std::fs::create_dir_all(dir.join("status.json/in-the-way")).unwrap();
+        assert!(!expires(&mut state), "its record cannot land");
+        stays(&state);
+
+        // A file where the folder of all the jobs was: a look gives `ENOTDIR`, also to root.
+        let jobs = dir.parent().unwrap().to_path_buf();
+        let aside = jobs.with_file_name("aside");
+        std::fs::rename(&jobs, &aside).unwrap();
+        std::fs::write(&jobs, "").unwrap();
+        assert!(!expires(&mut state), "fairq cannot look at the folder");
+        stays(&state);
+        std::fs::remove_file(&jobs).unwrap();
+        std::fs::rename(&aside, &jobs).unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(expires(&mut state), "the folder is gone");
+        assert_eq!(state.jobs[&id].status.state, JobState::Expired);
+        assert!(state.queue.is_empty());
+    }
+
     #[test]
     fn a_missing_needed_record_breaks_the_job_but_a_missing_after_record_does_not() {
         let missing = uuid::Uuid::new_v4();
@@ -2809,6 +2932,7 @@ mod tests {
         // A job of one core waits behind it, and it passed its limit.
         let behind = add_job(&mut state, JobState::Queued, 1, Some(5), 600);
 
+        let _folders = Folders::of(&state);
         let choice = choose(&mut state);
         assert_eq!(choice.start, None, "no job can start with one core free");
         assert_eq!(choice.finished, 1, "the job behind must give up");
@@ -2853,6 +2977,7 @@ mod tests {
         let blocked = add_job(&mut state, JobState::Queued, 1, Some(5), 600);
         state.jobs.get_mut(&blocked).unwrap().spec.locks = vec!["shared".to_string()];
 
+        let _folders = Folders::of(&state);
         let choice = choose(&mut state);
         assert_eq!(choice.start, None, "the lock stops the only queued job");
         assert_eq!(choice.finished, 1, "the job that waited must give up");
@@ -2899,6 +3024,7 @@ mod tests {
         let victim = add_job(&mut state, JobState::Queued, 1, Some(5), 600);
         state.jobs.get_mut(&victim).unwrap().spec.locks = vec!["shared".to_string()];
 
+        let _folders = Folders::of(&state);
         let choice = choose(&mut state);
         assert_eq!(choice.start, None, "no job can start");
         assert_eq!(choice.finished, 1, "the victim must give up");
@@ -2932,6 +3058,7 @@ mod tests {
         let waiter = add_job(&mut state, JobState::Queued, 1, Some(5), 600);
         state.jobs.get_mut(&waiter).unwrap().spec.needs = vec![root];
 
+        let _folders = Folders::of(&state);
         let choice = choose(&mut state);
         assert_eq!(choice.finished, 1, "the job that waited must give up");
 
@@ -2966,6 +3093,7 @@ mod tests {
         let after = add_job(&mut state, JobState::Queued, 1, None, 0);
         state.jobs.get_mut(&after).unwrap().spec.needs = vec![root];
 
+        let _folders = Folders::of(&state);
         let choice = choose(&mut state);
         assert_eq!(
             state.jobs[&after].status.state,
@@ -2991,6 +3119,7 @@ mod tests {
         let overdue = overdue(&state, None);
         assert_eq!(overdue.len(), 1, "the job passed its limit");
 
+        let _folders = Folders::of(&state);
         expire(
             &mut state,
             id,
@@ -3037,6 +3166,7 @@ mod tests {
     fn the_remedy_fits_the_reason_for_the_wait() {
         // A wait for capacity, in the plain form.
         let mut state = state_with(JobState::Queued, Some(60), 61);
+        let folders = Folders::of(&state);
         let id = state.queue[0];
         expire(
             &mut state,
@@ -3054,6 +3184,7 @@ mod tests {
         // A wait for capacity BEHIND A LARGE JOB. This text names a job, and
         // the remedy must still be the one for capacity.
         let mut state = state_with(JobState::Queued, Some(60), 61);
+        folders.add(&state);
         let id = state.queue[0];
         expire(
             &mut state,
@@ -3074,6 +3205,7 @@ mod tests {
 
         // A wait for a job that this job needs.
         let mut state = state_with(JobState::Queued, Some(60), 61);
+        folders.add(&state);
         let id = state.queue[0];
         expire(
             &mut state,
@@ -3095,6 +3227,7 @@ mod tests {
         // A wait for a LOCK. fairq gives a lock to one job at a time, so neither
         // a smaller claim nor a quiet machine changes anything.
         let mut state = state_with(JobState::Queued, Some(60), 61);
+        folders.add(&state);
         let id = state.queue[0];
         expire(
             &mut state,
