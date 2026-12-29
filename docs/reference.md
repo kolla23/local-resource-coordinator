@@ -20,6 +20,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write, and what fairq pause, resume and abort do when they cannot save the pause (issue #166). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-26: what a refused fairq kill changes, and a kill of an attempt that just ended (issue #172). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts, and fairq status says whose signal the record keeps (issue #336); fairq abort lists no job that stopped before its signal (issue #323). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-28: how long fairq tries to write the record of a job, what is lost after it, and the state of a job that a kill or fairq itself stopped (issues #395, #334). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -2038,9 +2039,14 @@ After that time the exit code, the signal and the measured use are lost, and
 `fairq status` gives the job as `failed` with an error that starts with
 `the supervisor stopped without a result`. The state is `killed` when a
 `fairq kill` came before the job ended. It is `failed` when the kill came after
-that, or when the coordinator had to stop a job that lost its supervisor. A job
-whose process id cannot be written has no record for a kill to use, so fairq
-stops it.
+that, or when the coordinator had to stop a job that lost its supervisor. A kill
+that comes after the end of an attempt, with a retry left, stops the retries, and
+the state is then `killed` too.
+
+A job whose process id cannot be written has no record for a kill to use, so
+fairq stops it. When its last record can be written, `error` names the cause. The
+state is then `failed`, or `killed` after a kill, or `completed` when the job
+answers the stop with the exit code 0: a wait for it then gives 0.
 
 ### When a change to the limit takes effect
 

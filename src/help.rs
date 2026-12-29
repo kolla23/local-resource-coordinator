@@ -1802,7 +1802,9 @@ After that time the exit code, the signal and the measured use are lost, and
 `fairq status` says `failed` with an error that starts with
 `the supervisor stopped without a result`. The state is `killed` when a
 `fairq kill` came before the job ended. It is `failed` when the kill came after
-that, or when the coordinator had to stop a job that lost its supervisor.
+that, or when the coordinator had to stop a job that lost its supervisor. A kill
+that comes after the end of an attempt, with a retry left, stops the retries, and
+the state is then `killed` too.
 
 The output of a job is a pipe
 -----------------------------
