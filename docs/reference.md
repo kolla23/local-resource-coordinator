@@ -2047,7 +2047,8 @@ A job whose process id cannot be written has no record for a kill to use, so
 fairq stops it. When its last record can be written, `error` names the cause. The
 state is then `failed`, or `killed` after a kill, or `completed` when the job
 answers the stop with the exit code 0: a wait for it then gives 0. A wait for a
-`failed` one gives 98, or the exit code that the job answered with.
+`failed` one gives 98. When the job answers with an exit code that is not 0, the
+wait gives that code, or 97 for a code from 97 to 255, as for each job.
 
 ### When a change to the limit takes effect
 
