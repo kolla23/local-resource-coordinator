@@ -20,7 +20,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write, and what fairq pause, resume and abort do when they cannot save the pause (issue #166). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-26: what a refused fairq kill changes, and a kill of an attempt that just ended (issue #172). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts, and fairq status says whose signal the record keeps (issue #336); fairq abort lists no job that stopped before its signal (issue #323). -->
-<!-- Modified by the local-resource-coordinator fork, 2026-12-28: how long fairq tries to write the record of a job, what is lost after it, and the state of a job that a kill or fairq itself stopped (issues #395, #334). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-28: how long fairq tries to write the record of a job, what is lost after it, and the state of a job that a kill or fairq itself stopped (issues #395, #334); the row for 98 names the one stop by fairq that gives it (issue #395). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -97,7 +97,7 @@ For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
 | 0 to 96 | **The job.** fairq gives the exit code of the job, unchanged. `fairq run -- sh -c 'exit 7'` gives 7. |
 | 97 to 127 | **fairq.** The code describes the queue or the wait, never the job. |
 | 97 | The job gave a code from 97 to 255. Read the record for it. |
-| 98 | **A signal ended the job** — one that fairq did not send, and that was not TERM or KILL. Read the number in the record before you act: a fault inside the job, such as SIGSEGV, means the work must change; a signal from outside, such as `kill -INT`, means the same command can run again. A kill, a cancel or a time limit gives 125, and an **external** `kill -9` gives 125 as well: fairq cannot know who sent it. |
+| 98 | **A signal ended the job** — one that fairq did not send, and that was not TERM or KILL. Read the number in the record before you act: a fault inside the job, such as SIGSEGV, means the work must change; a signal from outside, such as `kill -INT`, means the same command can run again. A kill, a cancel or a time limit gives 125, and an **external** `kill -9` gives 125 as well: fairq cannot know who sent it. One exception: when fairq stopped a job whose process id it could not record, for example on a full disk, the code is 98 and the field `error` of the record says so. |
 | 99 | **The kernel stopped the job for memory.** fairq REPORTS this and acts on it in no way: no new attempt, no changed claim. fairq reads a kill count that covers every program of your user, so it cannot say your job was the victim and cannot say the claim was too small — the machine can be full while your claim is correct. Compare the `usage` field with the claim. macOS keeps no such count and gives 125 for the same kill, so never wait for 99 there. |
 | 100 | The job has not stopped, so there is no result. Only `fairq status --quiet` with no wait gives it. |
 | 121 | fairq could not do what you asked. **The code does not say that no job ran**: a job that the command started, or one that it names, can still operate. A wait for a name that no coordinator read ends with this code, and each job continues. Check whether the job still operates before you run the work again. |
@@ -2046,7 +2046,8 @@ the state is then `killed` too.
 A job whose process id cannot be written has no record for a kill to use, so
 fairq stops it. When its last record can be written, `error` names the cause. The
 state is then `failed`, or `killed` after a kill, or `completed` when the job
-answers the stop with the exit code 0: a wait for it then gives 0.
+answers the stop with the exit code 0: a wait for it then gives 0. A wait for a
+`failed` one gives 98, or the exit code that the job answered with.
 
 ### When a change to the limit takes effect
 

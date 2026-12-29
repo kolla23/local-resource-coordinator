@@ -12393,6 +12393,44 @@ fn a_job_whose_pid_cannot_be_written_is_stopped() {
     );
 }
 
+/// A job that fairq stopped because its pid could not be written gives 98 once its result can be
+/// written, and `error` names that stop (#395).
+#[test]
+#[cfg(unix)]
+fn a_job_that_fairq_stopped_for_its_pid_gives_98_and_names_the_stop() {
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to hold a first attempt");
+        return;
+    }
+    let (h, gate, give_up) = a_supervisor_whose_tries_end_by_a_file("pidstop");
+    let own = h.root.join("own-pid");
+    let script = format!("echo $$ > {}; exec sleep 600", own.display());
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", &script,
+    ]);
+    let dir = h.job_dir(&id);
+    h.until("the first attempt is held", Duration::from_secs(30), || {
+        std::fs::read_to_string(dir.join("supervisor.log"))
+            .is_ok_and(|l| l.contains("fairq holds the job until"))
+    });
+    make_the_record_unwritable(&dir);
+    std::fs::write(&gate, "").unwrap();
+    own_pid(&h, &own);
+    std::fs::write(&give_up, "").unwrap();
+    h.until("the result waits", Duration::from_secs(30), || {
+        waiting_lines(&h, &id).len() == 2 || h.state_of(&id) == "failed"
+    });
+    std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+
+    let wait = h.fairq_within(&["wait", &id], Duration::from_secs(60));
+    assert_eq!(wait.status.code(), Some(98), "a signal ended the job");
+    let record = h.record(&id);
+    assert_eq!(record["state"], "failed", "{record}");
+    assert_eq!(record["signal"], libc::SIGTERM, "{record}");
+    let error = record["error"].as_str().unwrap_or_default();
+    assert!(error.contains("so fairq stopped the job"), "{record}");
+}
+
 /// A job that a kill stopped reads `killed` when its result could not be written, from this
 /// coordinator and from the next one (#334).
 #[test]

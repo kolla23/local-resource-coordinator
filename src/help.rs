@@ -15,7 +15,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-23: the topic on output names the record of a job whose output fairq could not write (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the topics on pause and abort name a pause that fairq could not save (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts (issue #336); the topic on abort says that a job that stopped before its signal is in no list (issue #323).
-// Modified by the local-resource-coordinator fork, 2026-12-28: the topic on output says how long fairq tries to write the record of a job, and what is lost after it (issues #395, #334).
+// Modified by the local-resource-coordinator fork, 2026-12-28: the topic on output says how long fairq tries to write the record of a job, and what is lost after it (issues #395, #334); the row for 98 names the one stop by fairq that gives it (issue #395).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -166,6 +166,8 @@ Exit codes
       97        the job gave a code from 97 to 255. Read the record for it.
       98        A SIGNAL ENDED THE JOB: not TERM, not KILL, and not from fairq.
                 A fault in the job, or `kill -INT`. The record names it.
+                One exception: fairq stopped a job whose process id it could
+                not record. The field `error` of the record then says so.
       99        THE KERNEL STOPPED THE JOB FOR MEMORY. fairq reports this with no
                 configuration. Give a larger `--mem` and submit the work again.
       100       the job has not stopped, so there is no result.
@@ -2346,6 +2348,8 @@ obeys it.
       97        the job gave a code from 97 to 255. Read the record for it.
       98        A SIGNAL ENDED THE JOB: not TERM, not KILL, and not from fairq.
                 A fault in the job, or `kill -INT`. The record names it.
+                One exception: fairq stopped a job whose process id it could
+                not record. The field `error` of the record then says so.
       99        THE KERNEL STOPPED THE JOB FOR MEMORY. fairq reports this with no
                 configuration. See the note below.
       100       the job has not stopped, so there is no result.
@@ -2392,6 +2396,11 @@ command can run again.
 TERM and KILL are the two signals that fairq keeps for 125. A kill, a cancel and a
 time limit give 125, and an EXTERNAL `kill -9` gives 125 as well: fairq cannot
 know who sent it.
+
+ONE STOP BY FAIRQ GIVES 98, with TERM or KILL in the record. fairq stops a job
+whose process id it cannot record, for example on a full disk, because no command
+could stop that job later. The field `error` says so, and the same command can run
+again once fairq can write its records.
 
 THE PROCESS THAT TAKES THE SIGNAL IS THE COMMAND THAT FAIRQ STARTED. `fairq submit
 -- sh -c my_binary` gives the shell to fairq, and a shell that survives the crash

@@ -44,6 +44,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-23: the notices for a log file that is not complete name both causes, an output that did not close and a write that failed (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: fairq resume and fairq abort say when the pause record was not saved, and give the code 1 (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-27: fairq run and fairq status name the signal of a failed attempt as that attempt's when a command stopped the job between two attempts (issue #336); the note on the answer of a stop names what the path with one request for each job still refuses (issue #323).
+// Modified by the local-resource-coordinator fork, 2026-12-28: the comment on the code 98 leaves room for a job that fairq stopped because it could not record its pid (issue #395).
 //! This module holds the commands that talk to the coordinator.
 
 use crate::cli::{self, StateFilter};
@@ -78,7 +79,7 @@ pub const EXIT_BAND_FLOOR: i32 = 97;
 /// exits 124 of its own accord looks the same as a wait that reached its time
 /// limit.
 pub const EXIT_JOB_RESERVED: i32 = 97;
-/// The exit code when a signal stopped the job, and fairq did not send it.
+/// The exit code when a signal stopped the job, and no kill, time limit or lack of memory did.
 ///
 /// The usual form is `128 + N`, and it collides with the band: a job that the
 /// out-of-memory killer stops gives 137, and a WAIT that the out-of-memory
