@@ -1,6 +1,7 @@
 // Modified by the local-resource-coordinator fork, 2026-10-01: the peer test holds the env lock (issue #5); tests use testutil::temp_dir (issue #5).
 // Modified by the local-resource-coordinator fork, 2026-10-01: test State gains the config-look fields; the config read takes its clocks before the lock (issue #17).
 // Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28).
+// Modified by the local-resource-coordinator fork, 2026-12-28: a debug-only switch holds the launch of a job after its starting record while a file is there, for at most 60 s, for the tests (issue #395).
 //! This module decides when each job starts.
 //!
 //! The rule is simple: a job starts when the machine has capacity for its
@@ -2011,6 +2012,9 @@ fn start_job(coord: &Arc<Coordinator>, id: uuid::Uuid) -> anyhow::Result<()> {
         ));
     }
 
+    #[cfg(debug_assertions)]
+    hold_before_the_launch(id);
+
     match crate::supervisor::spawn(id) {
         Ok(pid) => {
             {
@@ -2074,6 +2078,32 @@ fn start_job(coord: &Arc<Coordinator>, id: uuid::Uuid) -> anyhow::Result<()> {
             log(&format!("job {id} could not start: {e:#}"));
             Ok(())
         }
+    }
+}
+
+/// Holds the launch of a job while this folder has a file with the job's id, for at most 60 s.
+/// **This variable exists for the tests of fairq**, and a release build does not read it.
+#[cfg(debug_assertions)]
+const HOLD_BEFORE_THE_LAUNCH: &str = "FAIRQ_TEST_HOLD_BEFORE_THE_LAUNCH";
+
+/// A test of fairq holds the start of job `id` here, with `starting` on the disk (#395).
+#[cfg(debug_assertions)]
+fn hold_before_the_launch(id: uuid::Uuid) {
+    let Ok(gates) = std::env::var(HOLD_BEFORE_THE_LAUNCH) else {
+        return;
+    };
+    let gate = std::path::Path::new(&gates).join(id.to_string());
+    if !gate.exists() {
+        return;
+    }
+    log(&format!(
+        "job {id}: fairq holds the launch while {} is there because \
+         {HOLD_BEFORE_THE_LAUNCH} is set",
+        gate.display()
+    ));
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < end && gate.exists() {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

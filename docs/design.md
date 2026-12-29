@@ -4,6 +4,7 @@ description: The coordinator, the supervisor, the files on the disk, and the lim
 ---
 <!-- Modified by the local-resource-coordinator fork, 2026-11-03: the limits name the group that qex can stop after a pid is reused (issue #115). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-11-18: the program is named fairq (issue #28). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-28: the coordinator writes the end of a job whose supervisor stopped, which can be killed (issue #334). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -46,7 +47,7 @@ fail or restart, and the job must continue and must still record its result. A
 
 `hook.ran` stops a second run of the hook for one job. Several processes can make
 a job terminal: the supervisor writes the usual result, and the coordinator
-writes `cancelled`, `skipped` and the failure of a job whose supervisor stopped.
+writes `cancelled`, `skipped` and the end of a job whose supervisor stopped.
 Each of them makes this file with `create_new` before it starts the hook, and
 that operation succeeds for one process only. A person thus receives one
 message, also when the coordinator stops and starts again while the job runs.

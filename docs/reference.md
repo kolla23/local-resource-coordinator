@@ -20,6 +20,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-24: the page says what the record and fairq status give for a job whose output fairq could not write, and what fairq pause, resume and abort do when they cannot save the pause (issue #166). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-26: what a refused fairq kill changes, and a kill of an attempt that just ended (issue #172). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts, and fairq status says whose signal the record keeps (issue #336); fairq abort lists no job that stopped before its signal (issue #323). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-28: how long fairq tries to write the record of a job, what is lost after it, and the state of a job that a kill or fairq itself stopped (issues #395, #334); the row for 98 names the one stop by fairq that gives it (issue #395). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -96,7 +97,7 @@ For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
 | 0 to 96 | **The job.** fairq gives the exit code of the job, unchanged. `fairq run -- sh -c 'exit 7'` gives 7. |
 | 97 to 127 | **fairq.** The code describes the queue or the wait, never the job. |
 | 97 | The job gave a code from 97 to 255. Read the record for it. |
-| 98 | **A signal ended the job** — one that fairq did not send, and that was not TERM or KILL. Read the number in the record before you act: a fault inside the job, such as SIGSEGV, means the work must change; a signal from outside, such as `kill -INT`, means the same command can run again. A kill, a cancel or a time limit gives 125, and an **external** `kill -9` gives 125 as well: fairq cannot know who sent it. |
+| 98 | **A signal ended the job** — one that fairq did not send, and that was not TERM or KILL. Read the number in the record before you act: a fault inside the job, such as SIGSEGV, means the work must change; a signal from outside, such as `kill -INT`, means the same command can run again. A kill, a cancel or a time limit gives 125, and an **external** `kill -9` gives 125 as well: fairq cannot know who sent it. One exception: when fairq stopped a job whose process id it could not record, for example on a full disk, the code is 98 and the field `error` of the record says so. |
 | 99 | **The kernel stopped the job for memory.** fairq REPORTS this and acts on it in no way: no new attempt, no changed claim. fairq reads a kill count that covers every program of your user, so it cannot say your job was the victim and cannot say the claim was too small — the machine can be full while your claim is correct. Compare the `usage` field with the claim. macOS keeps no such count and gives 125 for the same kill, so never wait for 99 there. |
 | 100 | The job has not stopped, so there is no result. Only `fairq status --quiet` with no wait gives it. |
 | 121 | fairq could not do what you asked. **The code does not say that no job ran**: a job that the command started, or one that it names, can still operate. A wait for a name that no coordinator read ends with this code, and each job continues. Check whether the job still operates before you run the work again. |
@@ -2027,10 +2028,28 @@ When fairq cannot write a part of the output, for example while the disk is
 full for a time, the job continues with its own exit code. Its record then says
 `logs_dropped.incomplete`. The field `error` names the log file and the write
 that failed only when the last attempt of the job met the fault. fairq writes
-that record when the job ends. When the disk is still full at that moment, the
-record cannot be written either: `fairq status` then gives the job as `failed`
-with the error `the supervisor stopped without a result`, and nothing names the
-output that is missing.
+that record when the job ends. When the record cannot be written at that moment,
+for example on a disk that is still full, fairq tries it again for 30 seconds.
+The time is for each write, and the process id of the job is one of them, so a
+job can keep its claim, and a wait can continue, for longer than 30 seconds.
+fairq tries to write one line to `supervisor.log` in the folder of the job. That
+line names the fault. A full disk can refuse it too, and there is then no line.
+
+After that time the exit code, the signal and the measured use are lost, and
+`fairq status` gives the job as `failed` with an error that starts with
+`the supervisor stopped without a result`. The state is `killed` when a
+`fairq kill` came before the job ended. It is `failed` when the kill came after
+that, or when the coordinator had to stop a job that lost its supervisor. A kill
+that comes after the end of an attempt, with a retry left, stops the retries, and
+the state is then `killed` too.
+
+A job whose process id cannot be written has no record for a kill to use, so
+fairq stops it. When its last record can be written, `error` names the cause. The
+state is then `failed`, or `killed` after a kill, or `completed` when the job
+answers the stop with the exit code 0: a wait for it then gives 0. A wait for a
+`failed` one gives 98 when the signal of the stop ended the job. When the job
+answered the stop with an exit code, the wait gives that code, or 97 for a code
+from 97 to 255, as for each job.
 
 ### When a change to the limit takes effect
 

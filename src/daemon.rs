@@ -21,6 +21,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-14: a Submit that says `owned` gives its job to its connection (issue #347).
 // Modified by the local-resource-coordinator fork, 2026-12-23: a line of the log whose write fails is lost and ends nothing, and `say` writes a line to stderr the same way (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: a pause that cannot be saved is refused, and the answer to a resume says when it was not saved (issue #166).
+// Modified by the local-resource-coordinator fork, 2026-12-28: recovery gives killed to a job with no result that a kill stopped before its end (issue #334), and `try_log` says if its line landed (issue #395).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -1760,7 +1761,8 @@ fn recover(coord: &Arc<Coordinator>) -> Result<()> {
                 let ns = status.pid_ns.clone().zip(status.pid_ns_init_start);
                 let leader = (pid, start, ns);
                 let mode = LostLeader::Runs;
-                std::thread::spawn(move || stop_lost_job(coord2, id, dir, leader, mode, note));
+                let end = (JobState::Failed, note);
+                std::thread::spawn(move || stop_lost_job(coord2, id, dir, leader, mode, end));
             } else if requeue_unstarted(&mut status, supervisor_was_recorded) {
                 // `starting` is written before the supervisor creates the job
                 // process. With neither process alive and no job pid ever
@@ -1786,12 +1788,12 @@ fn recover(coord: &Arc<Coordinator>) -> Result<()> {
                 let ns = status.pid_ns.clone().zip(status.pid_ns_init_start);
                 let leader = (pid, start, ns);
                 let mode = LostLeader::Ended;
-                std::thread::spawn(move || stop_lost_job(coord2, id, dir, leader, mode, note));
+                let end = crate::supervisor::ended_without_a_result(&path, note);
+                std::thread::spawn(move || stop_lost_job(coord2, id, dir, leader, mode, end));
             } else {
-                status.state = JobState::Failed;
                 status.finished_at = Some(sys::now_secs());
                 status.blocked_reason = None;
-                status.error = Some(if same_boot {
+                let note = if same_boot {
                     "the coordinator stopped, and neither the job nor its supervisor continued"
                         .to_string()
                 } else {
@@ -1801,12 +1803,16 @@ fn recover(coord: &Arc<Coordinator>) -> Result<()> {
                     "the machine restarted while the job was active; no process of the job \
                      continued"
                         .to_string()
-                });
+                };
+                let (end, note) = crate::supervisor::ended_without_a_result(&path, note);
+                status.state = end;
+                status.error = Some(note);
                 retire_the_pids(&mut status);
                 job::write_status(&path, &status).ok();
                 log(&format!(
-                    "job {} was active but its processes are gone; the state is now failed",
-                    status.id
+                    "job {} was active but its processes are gone; the state is now {}",
+                    status.id,
+                    end.as_str()
                 ));
                 // This coordinator made the job terminal, so this coordinator
                 // tells the person. The supervisor is gone and cannot.
@@ -1924,7 +1930,7 @@ fn stop_lost_job(
     dir: std::path::PathBuf,
     leader: (i32, Option<u64>, Option<(String, u64)>),
     mode: LostLeader,
-    note: String,
+    (end, note): (JobState, String),
 ) {
     let outcome = std::panic::catch_unwind(move || {
         let (pid, start, ns) = leader;
@@ -1967,7 +1973,7 @@ fn stop_lost_job(
     let mut state = coord.state.lock().unwrap();
     match state.jobs.get_mut(&id) {
         Some(job) if job.status.state.is_active() => {
-            job.status.state = JobState::Failed;
+            job.status.state = end;
             job.status.finished_at = Some(sys::now_secs());
             job.status.blocked_reason = None;
             job.status.error = Some(note);
@@ -1976,7 +1982,8 @@ fn stop_lost_job(
             job::write_status(&dir, &status).ok();
             if mode == LostLeader::Ended {
                 log(&format!(
-                    "job {id} was active but its processes are gone; the state is now failed"
+                    "job {id} was active but its processes are gone; the state is now {}",
+                    end.as_str()
                 ));
             }
             // This coordinator made the job terminal, so this coordinator
@@ -3511,6 +3518,19 @@ pub fn log(message: &str) {
     let mut out = std::io::stdout();
     let _ = writeln!(out, "[{}] {message}", sys::now_secs());
     let _ = out.flush();
+}
+
+/// Writes one line as `log` does, and says if it landed. It passes by the buffer of stdout, which
+/// keeps a line that failed: a caller that tries again would then write it twice.
+pub fn try_log(message: &str) -> bool {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    let line = format!("[{}] {message}\n", sys::now_secs());
+    std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).write_all(line.as_bytes()))
+        .is_ok()
 }
 
 /// Writes one line to stderr, which is the log file of a supervisor, with no time before it. A

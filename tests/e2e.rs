@@ -92,6 +92,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-26: rows for what a refused kill leaves of a job, for a kill of an attempt that just ended, and for a link or a folder at the name of a mark (issues #172, #361, #331).
 // Modified by the local-resource-coordinator fork, 2026-12-27: rows for a group that is gone before its members are listed, for a stage that ends before its signal, for unknown names beside a group, and for what the readers say of a stop between two attempts; the row of a zombie leader runs on macOS (issues #176, #323, #327, #336, #173).
 // Modified by the local-resource-coordinator fork, 2026-12-28: rows for a fairq that starts with SIGCHLD ignored: the results of its jobs and hooks, the answer of version --check, and what a job inherits (issue #180).
+// Modified by the local-resource-coordinator fork, 2026-12-28: rows for a supervisor whose record cannot be written: the result, the pid of the job, the first record, and the state after a kill (issues #395, #334).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -12203,6 +12204,376 @@ fn make_the_record_unwritable(dir: &Path) {
 fn put_the_record_back(dir: &Path) {
     std::fs::remove_dir_all(dir.join("status.json")).unwrap();
     std::fs::rename(dir.join("status.json.saved"), dir.join("status.json")).unwrap();
+}
+
+/// Starts the harness of a row whose supervisor cannot write a record (#395): it tries for
+/// `patience_ms`, and the stop hook writes each state with its exit code.
+fn a_supervisor_that_tries_for(tag: &str, patience_ms: u32) -> Harness {
+    let mut h = Harness::new(tag, ABORT_CONFIG);
+    let mark = h.root.join("hook.txt");
+    h.write_config(&format!(
+        "{ABORT_CONFIG}[hooks]\non_stop_states = [\"failed\", \"killed\", \"completed\"]\n\
+         on_stop = [\"sh\", \"-c\", \"echo $FAIRQ_STATE $FAIRQ_EXIT_CODE >> {}\"]\n",
+        mark.display()
+    ));
+    h.extra_env.push((
+        "FAIRQ_TEST_RECORD_PATIENCE_MS".into(),
+        patience_ms.to_string(),
+    ));
+    h
+}
+
+/// The harness of a row that holds the first process until the first file is there, and ends the
+/// tries of one write with the second: no clock says when the process began or ended (#357).
+fn a_supervisor_whose_tries_end_by_a_file(tag: &str) -> (Harness, PathBuf, PathBuf) {
+    let mut h = a_supervisor_that_tries_for(tag, 60_000);
+    let (gate, give_up) = (h.root.join("first"), h.root.join("give-up"));
+    for (name, file) in [
+        ("FAIRQ_TEST_HOLD_BEFORE_FIRST_PROCESS", &gate),
+        ("FAIRQ_TEST_END_THE_RECORD_PATIENCE", &give_up),
+    ] {
+        h.extra_env.push((name.into(), file.display().to_string()));
+    }
+    (h, gate, give_up)
+}
+
+/// The pid that a job wrote to `file`, once it is there.
+fn own_pid(h: &Harness, file: &Path) -> i32 {
+    let read = || std::fs::read_to_string(file).ok()?.trim().parse().ok();
+    h.until("the process began", Duration::from_secs(30), || {
+        read().is_some()
+    });
+    read().unwrap()
+}
+
+/// Runs a job that adds a line to `ran`, answers TERM with nothing, and ends with 3 once `go` is
+/// there. Gives its id once the job itself said that it began.
+fn a_job_that_ends_with_3(h: &Harness, name: &str, more: &[&str]) -> (String, PathBuf) {
+    let c = h.root.join(name);
+    std::fs::create_dir_all(&c).unwrap();
+    let script = format!(
+        "trap '' TERM; echo ran >> {c}/ran; while [ ! -e {c}/go ]; do sleep 0.05; done; exit 3",
+        c = c.display()
+    );
+    let mut args = vec!["submit", "--cpu", "1", "--mem", "64MB"];
+    args.extend_from_slice(more);
+    args.extend_from_slice(&["--", "sh", "-c", &script]);
+    let id = h.submit(&args);
+    h.until("the job began", Duration::from_secs(30), || {
+        c.join("ran").exists() && h.has_started(&id)
+    });
+    (id, c)
+}
+
+/// A job folder that takes no new file, so no record can be written and the one there can be
+/// read, as on a full disk (#395). It takes files again when this is dropped.
+struct TakesNoFile(PathBuf);
+
+impl TakesNoFile {
+    fn new(dir: PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = std::fs::write(dir.join("probe"), "");
+        assert!(probe.is_err(), "not evaluated: this user writes anywhere");
+        TakesNoFile(dir)
+    }
+}
+
+impl Drop for TakesNoFile {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700)).ok();
+    }
+}
+
+/// The lines of `supervisor.log` that say that a record or a result of `id` waits.
+fn waiting_lines(h: &Harness, id: &str) -> Vec<String> {
+    let log = std::fs::read_to_string(h.job_dir(id).join("supervisor.log")).unwrap_or_default();
+    log.lines()
+        .filter(|l| l.contains(id) && l.contains(" of the job is waiting"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A result that cannot be written when the job ends is written once the write works again, with
+/// the exit code of the job (#395).
+#[test]
+fn a_result_that_cannot_be_written_at_first_is_kept() {
+    let h = a_supervisor_that_tries_for("resultlater", 60_000);
+    let (id, c) = a_job_that_ends_with_3(&h, "one", &[]);
+    let dir = h.job_dir(&id);
+    make_the_record_unwritable(&dir);
+    std::fs::write(c.join("go"), "").unwrap();
+    h.until("the result waits", Duration::from_secs(30), || {
+        !waiting_lines(&h, &id).is_empty() || h.state_of(&id) != "running"
+    });
+    assert_eq!(h.state_of(&id), "running", "no result before its record");
+    // Only the folder in the way goes: a rename of the old record could land after the new one.
+    std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+
+    let wait = h.fairq_within(&["wait", &id], Duration::from_secs(60));
+    assert_eq!(wait.status.code(), Some(3), "the code of the job");
+    let record = h.record(&id);
+    assert_eq!(record["state"], "failed", "{record}");
+    assert_eq!(record["exit_code"], 3, "{record}");
+    let lines = waiting_lines(&h, &id);
+    assert!(
+        lines.len() == 1 && lines[0].contains("the result of the job is waiting; "),
+        "one line, and this fault is not a full disk: {lines:?}"
+    );
+    h.until("the stop hook ran", Duration::from_secs(30), || {
+        !h.hook_lines().is_empty()
+    });
+    assert_eq!(h.hook_lines(), ["failed 3"]);
+}
+
+/// A result that cannot be written in the whole time is lost, the job says so, and no further
+/// attempt starts (#395).
+#[test]
+fn a_result_that_cannot_be_written_in_time_is_lost_and_fairq_says_so() {
+    let h = a_supervisor_that_tries_for("resultlost", 300);
+    for (name, more) in [("plain", &[][..]), ("retried", &["--retries", "1"][..])] {
+        let (id, c) = a_job_that_ends_with_3(&h, name, more);
+        let _full = TakesNoFile::new(h.job_dir(&id));
+        std::fs::write(c.join("go"), "").unwrap();
+        let wait = h.fairq_within(&["wait", &id], Duration::from_secs(60));
+        assert_eq!(wait.status.code(), Some(121), "{name}: no result");
+        let s = h.status_json(&id);
+        let error = s["error"].as_str().unwrap_or_default();
+        assert_eq!(s["state"], "failed", "{name}: {s}");
+        assert!(
+            error.starts_with("the supervisor stopped without a result"),
+            "{name}: {error}"
+        );
+        assert_eq!(waiting_lines(&h, &id).len(), 1, "{name}: one line");
+        let ran = std::fs::read_to_string(c.join("ran")).unwrap();
+        assert_eq!(ran, "ran\n", "{name}: the job ran one time");
+    }
+}
+
+/// A job whose pid cannot be written is stopped: no record names its process, so no command
+/// could stop it (#395).
+#[test]
+#[cfg(unix)]
+fn a_job_whose_pid_cannot_be_written_is_stopped() {
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to hold a first attempt");
+        return;
+    }
+    let (h, gate, give_up) = a_supervisor_whose_tries_end_by_a_file("pidlost");
+    let own = h.root.join("own-pid");
+    let script = format!("echo $$ > {}; exec sleep 600", own.display());
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", &script,
+    ]);
+    let log = h.job_dir(&id).join("supervisor.log");
+    let said = |text: &str| std::fs::read_to_string(&log).is_ok_and(|l| l.contains(text));
+    h.until("the first attempt is held", Duration::from_secs(30), || {
+        said("fairq holds the job until")
+    });
+    make_the_record_unwritable(&h.job_dir(&id));
+    std::fs::write(&gate, "").unwrap();
+
+    let pid = own_pid(&h, &own);
+    std::fs::write(&give_up, "").unwrap();
+    h.until("fairq stopped the job", Duration::from_secs(30), || {
+        said("so fairq stopped the job") || h.state_of(&id) == "failed"
+    });
+    std::fs::write(&give_up, "").unwrap();
+    h.until("the job is failed", Duration::from_secs(30), || {
+        h.state_of(&id) == "failed"
+    });
+    assert!(Harness::stopped(pid), "the process of the job is gone");
+    assert!(said("so fairq stopped the job"), "the supervisor says why");
+    let s = h.status_json(&id);
+    let error = s["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("the supervisor stopped without a result"),
+        "{error}"
+    );
+}
+
+/// A job that fairq stopped because its pid could not be written gives 98 once its result can be
+/// written, and `error` names that stop (#395).
+#[test]
+#[cfg(unix)]
+fn a_job_that_fairq_stopped_for_its_pid_gives_98_and_names_the_stop() {
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to hold a first attempt");
+        return;
+    }
+    let (h, gate, give_up) = a_supervisor_whose_tries_end_by_a_file("pidstop");
+    let own = h.root.join("own-pid");
+    let script = format!("echo $$ > {}; exec sleep 600", own.display());
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", &script,
+    ]);
+    let dir = h.job_dir(&id);
+    h.until("the first attempt is held", Duration::from_secs(30), || {
+        std::fs::read_to_string(dir.join("supervisor.log"))
+            .is_ok_and(|l| l.contains("fairq holds the job until"))
+    });
+    make_the_record_unwritable(&dir);
+    std::fs::write(&gate, "").unwrap();
+    own_pid(&h, &own);
+    std::fs::write(&give_up, "").unwrap();
+    h.until("the result waits", Duration::from_secs(30), || {
+        waiting_lines(&h, &id).len() == 2 || h.state_of(&id) == "failed"
+    });
+    std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+
+    let wait = h.fairq_within(&["wait", &id], Duration::from_secs(60));
+    assert_eq!(wait.status.code(), Some(98), "a signal ended the job");
+    let record = h.record(&id);
+    assert_eq!(record["state"], "failed", "{record}");
+    assert_eq!(record["signal"], libc::SIGTERM, "{record}");
+    let error = record["error"].as_str().unwrap_or_default();
+    assert!(error.contains("so fairq stopped the job"), "{record}");
+}
+
+/// A job that a kill stopped reads `killed` when its result could not be written, from this
+/// coordinator and from the next one (#334).
+#[test]
+#[cfg(unix)]
+fn a_killed_job_whose_result_cannot_be_written_reads_killed() {
+    let h = a_supervisor_that_tries_for("killedlost", 300);
+    let (id, c) = a_job_that_ends_with_3(&h, "one", &["--retries", "2"]);
+    let dir = h.job_dir(&id);
+    let kill = h.fairq(&["kill", &id, "--signal", "TERM", "--grace", "60s"]);
+    assert_eq!(kill.status.code(), Some(0), "{kill:?}");
+    make_the_record_unwritable(&dir);
+    std::fs::write(c.join("go"), "").unwrap();
+    let wait = h.fairq_within(&["wait", &id], Duration::from_secs(60));
+    assert_eq!(wait.status.code(), Some(125), "a job that a kill stopped");
+    let reads_killed = |start: &str| {
+        let s = h.status_json(&id);
+        let error = s["error"].as_str().unwrap_or_default().to_string();
+        assert_eq!(s["state"], "killed", "{s}");
+        assert!(
+            error.starts_with(start) && error.contains("A command killed this job"),
+            "{error}"
+        );
+    };
+    reads_killed("the supervisor stopped without a result");
+    h.until("the stop hook ran", Duration::from_secs(30), || {
+        !h.hook_lines().is_empty()
+    });
+    assert_eq!(h.hook_lines(), ["killed"]);
+
+    let coordinator = h.coordinator_pid();
+    unsafe { libc::kill(coordinator, libc::SIGKILL) };
+    h.until("the coordinator is gone", Duration::from_secs(30), || {
+        Harness::stopped(coordinator)
+    });
+    put_the_record_back(&dir);
+    h.coordinator_pid();
+    h.until("the job is over", Duration::from_secs(30), || {
+        h.state_of(&id) != "running"
+    });
+    reads_killed("the coordinator stopped, and neither the job nor its supervisor continued");
+    assert_eq!(h.record(&id)["state"], "killed", "on the disk too");
+}
+
+/// Holds the launch of a job, after its `starting` record, while the row keeps a file with the
+/// job's id in the folder this gives; or says the build has no such switch.
+fn hold_the_launch(h: &mut Harness) -> Option<PathBuf> {
+    // The switch exists in a debug build only.
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to hold a launch");
+        return None;
+    }
+    let gates = h.root.join("launch-gates");
+    std::fs::create_dir_all(&gates).unwrap();
+    h.extra_env.push((
+        "FAIRQ_TEST_HOLD_BEFORE_THE_LAUNCH".into(),
+        gates.display().to_string(),
+    ));
+    Some(gates)
+}
+
+/// Waits until the coordinator's log says that it holds the launch of job `id`.
+fn the_launch_is_held(h: &Harness, id: &str) {
+    let line = format!("job {id}: fairq holds the launch");
+    Harness::poll_until("the launch is held", FIRST_ANSWER, || {
+        !h.log_lines(&line).is_empty()
+    });
+}
+
+/// The first record of a first attempt is tried one time (#395): until it lands no file may name
+/// the supervisor, and a coordinator that starts then would run the job a second time.
+#[test]
+fn a_first_record_that_cannot_be_written_is_tried_one_time() {
+    let mut h = a_supervisor_that_tries_for("firstrecord", 60_000);
+    let Some(gates) = hold_the_launch(&mut h) else {
+        return;
+    };
+    h.ok(&["pause", "queue"]);
+    let ran = h.root.join("ran");
+    let script = format!("echo ran >> {}", ran.display());
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", &script,
+    ]);
+    std::fs::write(gates.join(&id), "").unwrap();
+    h.ok(&["resume", "queue", "--all"]);
+    the_launch_is_held(&h, &id);
+    assert_eq!(h.record(&id)["state"], "starting", "the record went first");
+    let log = h.job_dir(&id).join("supervisor.log");
+    std::fs::write(&log, "").unwrap();
+    let _full = TakesNoFile::new(h.job_dir(&id));
+    std::fs::remove_file(gates.join(&id)).unwrap();
+
+    // Half of the time that a record is tried for: with that time the job still reads `starting`.
+    h.until("the job is failed", Duration::from_secs(30), || {
+        h.state_of(&id) == "failed"
+    });
+    let error = h.status_json(&id)["error"].to_string();
+    assert!(
+        error.contains("the supervisor stopped without a result"),
+        "{error}"
+    );
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert!(said.contains("writing the job status"), "the write: {said}");
+    assert_eq!(waiting_lines(&h, &id), Vec::<String>::new());
+    assert!(!ran.exists(), "nothing of the job ran");
+}
+
+/// A job that ends by itself while its pid cannot be written keeps its own result: fairq stopped
+/// nothing, so the record does not say that it did (#395).
+#[test]
+#[cfg(unix)]
+fn a_job_that_ends_while_its_pid_cannot_be_written_keeps_its_result() {
+    if !cfg!(debug_assertions) {
+        eprintln!("skipped: a release build has no test switch to hold a first attempt");
+        return;
+    }
+    let (h, gate, give_up) = a_supervisor_whose_tries_end_by_a_file("pidlater");
+    let own = h.root.join("own-pid");
+    let script = format!("echo $$ > {}; exit 3", own.display());
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", &script,
+    ]);
+    let dir = h.job_dir(&id);
+    h.until("the first attempt is held", Duration::from_secs(30), || {
+        std::fs::read_to_string(dir.join("supervisor.log"))
+            .is_ok_and(|l| l.contains("fairq holds the job until"))
+    });
+    make_the_record_unwritable(&dir);
+    std::fs::write(&gate, "").unwrap();
+    let pid = own_pid(&h, &own);
+    h.until("the process ended", Duration::from_secs(30), || {
+        Harness::state_by_ps(pid) == Some('Z') || unsafe { libc::kill(pid, 0) } != 0
+    });
+    std::fs::write(&give_up, "").unwrap();
+    h.until("the result waits", Duration::from_secs(30), || {
+        waiting_lines(&h, &id).len() == 2 || h.state_of(&id) == "failed"
+    });
+    std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+
+    let wait = h.fairq_within(&["wait", &id], Duration::from_secs(60));
+    assert_eq!(wait.status.code(), Some(3), "the code of the job");
+    let record = h.record(&id);
+    assert_eq!(record["exit_code"], 3, "{record}");
+    assert_eq!(record["error"], serde_json::Value::Null, "{record}");
 }
 
 /// The sentence of a cancel whose record did not reach the disk (#315, #322).

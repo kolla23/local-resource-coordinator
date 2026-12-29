@@ -14,6 +14,7 @@ description: The one page that an agent needs, and the property that makes fairq
 <!-- Modified by the local-resource-coordinator fork, 2026-12-07: the row for 125 names the job that answers a kill with an exit code (issue #321). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-14: a SIGKILL or a hangup of fairq run cancels a job that still waits (issue #347). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-19: the page names the commands that catch a signal from their start, and what their sentence names before the wait begins (issue #355). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-28: the row for 98 names the one stop by fairq that gives it (issue #395). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -147,7 +148,7 @@ For `fairq pipeline` and `--each-line`, see `fairq help pipeline` and
 | 0 to 96 | **The job.** The exit code of the job, unchanged. |
 | 97 to 127 | **fairq.** The queue or the wait, never the job. |
 | 97 | The job gave a code from 97 to 255. Read the record for it. |
-| 98 | **A signal ended the job** — one that fairq did not send, and that was not TERM or KILL. **Read the number in the record before you act**, because two causes give this code and need opposite answers: a fault inside the job, such as SIGSEGV or SIGABRT, means the work must change; a signal from outside, such as `kill -INT`, means somebody stopped you and the same command can run again. TERM and KILL give 125. The process that takes the signal is the command fairq started: `-- sh -c my_binary` gives fairq the shell, and a shell that survives its child exits 139, which fairq reports as 97. |
+| 98 | **A signal ended the job** — one that fairq did not send, and that was not TERM or KILL. **Read the number in the record before you act**, because two causes give this code and need opposite answers: a fault inside the job, such as SIGSEGV or SIGABRT, means the work must change; a signal from outside, such as `kill -INT`, means somebody stopped you and the same command can run again. TERM and KILL give 125, with one exception: when fairq stopped a job whose process id it could not record, for example on a full disk, the code is 98 and the field `error` of the record says so. The process that takes the signal is the command fairq started: `-- sh -c my_binary` gives fairq the shell, and a shell that survives its child exits 139, which fairq reports as 97. |
 | 99 | **The kernel stopped the job for memory.** fairq REPORTS this and acts on it in no way: no new attempt, no changed claim. fairq reads a kill count that covers every program of your user, so it cannot say your job was the victim and cannot say the claim was too small — the machine can be full while your claim is correct. Compare the `usage` field with the claim, and submit again when the memory is free. macOS keeps no such count and gives 125 for the same kill, so never wait for 99 there. |
 | 100 | The job has not stopped, so there is no result. Only `fairq status --quiet` with no wait gives it. |
 | 121 | fairq could not do what you asked. **The code does not say that no job ran**: a job that the command started, or one that it names, can still operate. A wait for a name that no coordinator read ends with this code, and each job continues. Check whether the job still operates before you run the work again. |
@@ -180,10 +181,10 @@ record.
 out-of-memory kill gives 137. A dead process writes no exit code, so `128 + N`
 from a fairq command can only mean that the **command** died — the job is then not
 described at all, and it can still operate. fairq gives **98** for a job that a
-signal stopped and that fairq did not stop itself; the record names the signal. A
-kill, a cancel or a time limit gives **125**, and a kill for memory gives
-**99**, because fairq knows the cause of those and each takes a different
-correction.
+signal stopped and that fairq did not stop itself, except a job whose process id
+fairq could not record; the record names the signal. A kill, a cancel or a time
+limit gives **125**, and a kill for memory gives **99**, because
+fairq knows the cause of those and each takes a different correction.
 
 fairq catches Ctrl-C and SIGTERM during a wait, so the usual case gives **122**
 with a sentence in place of 130 in silence. A **second** Ctrl-C stops the
