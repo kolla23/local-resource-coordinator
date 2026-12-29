@@ -12597,10 +12597,12 @@ fn unwritten_lines(h: &Harness, id: &str, state: &str) -> usize {
     h.log_lines(&words).len()
 }
 
-/// Starts a job that keeps the one core until the end of the row, and waits until it runs.
+/// Starts a job that keeps the one core until the folder of the row is deleted, and waits until
+/// it runs: a row that fails leaves no process behind either.
 fn hold_the_one_core(h: &Harness) {
+    let script = format!("while [ -d {} ]; do sleep 0.2; done", h.root.display());
     let id = h.submit(&[
-        "submit", "--cpu", "1", "--mem", "64MB", "--", "sleep", "600",
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sh", "-c", &script,
     ]);
     h.until("the holder runs", Duration::from_secs(30), || {
         h.has_started(&id)
@@ -12643,6 +12645,9 @@ fn an_expiry_that_cannot_be_written_leaves_the_job_queued() {
 
     // Only the folder in the way goes: a rename of the old record could land after the new one.
     std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+    h.until("the wait ends", Duration::from_secs(30), || {
+        wait.try_wait().unwrap().is_some()
+    });
     let code = wait.wait().unwrap().code();
     assert_eq!(code, Some(123), "the wait ends once the record is written");
     assert_eq!(h.state_of(&id), "expired");
