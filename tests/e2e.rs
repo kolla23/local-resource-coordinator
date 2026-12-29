@@ -12609,6 +12609,16 @@ fn hold_the_one_core(h: &Harness) {
     });
 }
 
+/// Waits until the record on the disk holds the last queue reason that a job with `--needs` gets,
+/// so no write of the scheduler lands while the row changes the folder of that job.
+fn its_reason_is_on_the_disk(h: &Harness, id: &str, end: &str) {
+    h.until("the reason is written", Duration::from_secs(30), || {
+        let record = h.record(id);
+        let reason = record["blocked_reason"].as_str().unwrap_or_default();
+        reason.starts_with("waits for the job ") && reason.ends_with(end)
+    });
+}
+
 /// An expiry whose record cannot be written is not said (#340): `fairq status`, `fairq list` and
 /// `fairq wait` give the job as `queued` until the record is on the disk, and no hook runs.
 #[test]
@@ -12673,6 +12683,7 @@ fn a_skip_that_cannot_be_written_leaves_the_job_queued() {
     let two = h.submit(&[&["submit", "--needs", &one], &size[..], &["--", "true"]].concat());
     let three = h.submit(&[&["submit", "--needs", &two], &size[..], &["--", "true"]].concat());
     let dir = h.job_dir(&two);
+    its_reason_is_on_the_disk(&h, &two, "which is running");
     make_the_record_unwritable(&dir);
     std::fs::write(&end, "").unwrap();
 
@@ -12715,6 +12726,8 @@ fn a_waiting_job_whose_folder_is_gone_still_ends() {
     let limit = ["submit", "--max-queue-time", "1s"];
     let one = h.submit(&[&limit[..], &size[..], &["--", "true"]].concat());
     let two = h.submit(&[&["submit", "--needs", &one], &size[..], &["--", "true"]].concat());
+    // The first job has its reason, the pause, from its submission.
+    its_reason_is_on_the_disk(&h, &two, "which is queued");
     for id in [&one, &two] {
         std::fs::remove_dir_all(h.job_dir(id)).unwrap();
     }
