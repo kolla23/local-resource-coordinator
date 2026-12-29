@@ -302,12 +302,13 @@ the whole pipeline, or give it no value.
 
 **fairq writes the record first.** While the record of a job that reached its
 limit cannot be written, for example on a full disk, the job stays `queued`.
-fairq tries the write again each time that it looks at the queue, and
-`run/daemon.log` in the state directory names the fault once, when that file can
-take the line. Until the write works, every command counts the job as a job that
-waits, so it keeps its `--dedupe-key` and the jobs that need it wait. When the
-machine gets room for it first, the job starts. A job that fairq skips stays
-`queued` in the same way. A job whose own folder was deleted ends with no record.
+fairq tries the write again each time that it looks at the queue, and it tries to
+write one line to `run/daemon.log` in the state directory. That line names the
+fault. A full disk can refuse it too, and there is then no line. Until the write
+works, every command counts the job as a job that waits, so it keeps its
+`--dedupe-key` and the jobs that need it wait. When the machine gets room for it
+first, the job starts. A job that fairq skips stays `queued` in the same way. A
+job whose own folder was deleted ends with no record.
 
 There is no value by default, and the config file has none until you write one. A
 job that fairq discards is work that a person wanted, so fairq never chooses that for
