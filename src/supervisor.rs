@@ -20,6 +20,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-22: a debug-only switch holds stop_process_group at the last check of its TERM grace until a file is there, for at most 60 s, for the tests (issue #215).
 // Modified by the local-resource-coordinator fork, 2026-12-23: the lines for stderr go through daemon::say, log_without_panic is gone, since daemon::log ignores a failed write, and a write of the output that failed is named in the record (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-27: a group with no member listed is asked once more, and one that is gone holds nothing (issue #176); the zombie leader's start is read with its group (issue #173); the text of a stop between two attempts comes from job.rs, and a kill that comes once an attempt failed writes it too (issue #336).
+// Modified by the local-resource-coordinator fork, 2026-12-28: a record that cannot be written is tried for 30 s, a job whose pid cannot be recorded is stopped, and a job with no result reads killed when a kill came before its end (issues #395, #334).
 //! This module holds the supervisor. One supervisor controls one job.
 //!
 //! The supervisor is a separate process for one reason: the coordinator can
@@ -262,14 +263,16 @@ pub fn reap(coord: Arc<Coordinator>, id: uuid::Uuid, pid: i32) {
                     }
                     stop_process_group(id, pid, job_start, job_ns);
                     note.push_str("; fairq stopped the job process");
-                } else {
-                    kill_what_the_job_left(id, pid, job_start, job_ns);
+                    return (JobState::Failed, note);
                 }
+                let found = ended_without_a_result(&dir, note);
+                kill_what_the_job_left(id, pid, job_start, job_ns);
+                return found;
             }
-            note
+            ended_without_a_result(&dir, note)
         });
-        let note = match outcome {
-            Ok(note) => note,
+        let (end, note) = match outcome {
+            Ok(found) => found,
             // A fault here must not leave the job active with its claim: end the coordinator, so
             // the next recovery fails the job and stops what it left.
             Err(_) => {
@@ -284,7 +287,7 @@ pub fn reap(coord: Arc<Coordinator>, id: uuid::Uuid, pid: i32) {
         let mut state = coord.state.lock().unwrap();
         match state.jobs.get_mut(&id) {
             Some(job) if job.status.state.is_active() => {
-                job.status.state = JobState::Failed;
+                job.status.state = end;
                 job.status.finished_at = Some(sys::now_secs());
                 // A pid in a terminal record invites a signal to whoever holds
                 // the number later. Keep it as history only, as the supervisor
@@ -332,6 +335,114 @@ pub fn reap(coord: Arc<Coordinator>, id: uuid::Uuid, pid: i32) {
     }
 
     coord.notify();
+}
+
+/// The state and the text of a job with no result whose leader had ended: the mark of a kill
+/// makes it `killed` (#334). Read before the check of what the job left: a later kill met no job.
+pub(crate) fn ended_without_a_result(dir: &std::path::Path, note: String) -> (JobState, String) {
+    if crate::enforce::was_user_killed(dir) {
+        let killed = "A command killed this job, and fairq has no result of it";
+        return (JobState::Killed, format!("{note}. {killed}"));
+    }
+    (JobState::Failed, note)
+}
+
+/// The state of a job that fairq stopped because its record could not be written (#395). A
+/// wait for a `failed` record ends with the code of the job, so the code 0 stays `completed`.
+fn stopped_for_its_record(code: Option<i32>, dir: &std::path::Path) -> JobState {
+    if code == Some(0) {
+        return JobState::Completed;
+    }
+    if crate::enforce::was_user_killed(dir) {
+        return JobState::Killed;
+    }
+    JobState::Failed
+}
+
+/// How long the supervisor tries to write a record that the disk refuses (#395). A full disk can
+/// free in that time; the job keeps its claim until the end of it.
+const RECORD_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Sets that time, in milliseconds. **This variable exists for the tests of fairq**, and a
+/// release build does not read it.
+#[cfg(debug_assertions)]
+const RECORD_PATIENCE_MS: &str = "FAIRQ_TEST_RECORD_PATIENCE_MS";
+
+/// Names a file that ends that time early for one write, which deletes the file: a test orders
+/// the end of the tries after an event. **This variable exists for the tests of fairq** too.
+#[cfg(debug_assertions)]
+const END_THE_RECORD_PATIENCE: &str = "FAIRQ_TEST_END_THE_RECORD_PATIENCE";
+
+/// Writes the record, and tries again for `RECORD_PATIENCE` when the write fails (#395). The
+/// write replaces the whole file, so it can run twice.
+fn write_with_patience(id: uuid::Uuid, dir: &std::path::Path, status: &JobStatus) -> Result<()> {
+    #[allow(unused_mut)]
+    let mut patience = RECORD_PATIENCE;
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(RECORD_PATIENCE_MS)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        patience = Duration::from_millis(ms);
+    }
+    let what = if status.state.is_terminal() {
+        "result"
+    } else {
+        "record"
+    };
+    try_until(
+        patience,
+        || job::write_status(dir, status),
+        |fault| crate::daemon::try_log(&waiting_line(id, what, patience, fault)),
+    )
+}
+
+/// Runs `write` until it works or `patience` ends. `say` gets the fault until it says once that
+/// its line landed: the log can be on the same full disk.
+fn try_until(
+    patience: Duration,
+    mut write: impl FnMut() -> Result<()>,
+    mut say: impl FnMut(&anyhow::Error) -> bool,
+) -> Result<()> {
+    let end = std::time::Instant::now() + patience;
+    let mut pause = Duration::from_millis(50);
+    let mut said = false;
+    loop {
+        let fault = match write() {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        said = said || say(&fault);
+        #[cfg(debug_assertions)]
+        if std::env::var_os(END_THE_RECORD_PATIENCE)
+            .is_some_and(|file| std::fs::remove_file(file).is_ok())
+        {
+            return Err(fault);
+        }
+        if std::time::Instant::now() >= end {
+            return Err(fault);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_secs(1));
+        said = said || say(&fault);
+    }
+}
+
+/// The line of a write that waits. It names disk space only for the faults that mean it.
+fn waiting_line(id: uuid::Uuid, what: &str, patience: Duration, fault: &anyhow::Error) -> String {
+    let code = fault
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(|e| e.raw_os_error());
+    let waits = match code {
+        Some(libc::ENOSPC | libc::EDQUOT) => " for disk space",
+        _ => "",
+    };
+    format!(
+        "job {id}: the {what} of the job is waiting{waits}; fairq tries to write it for {}: \
+         {fault:#}",
+        crate::units::format_duration(patience)
+    )
 }
 
 /// Removes the dead supervisor from a legacy retry record and persists the
@@ -633,7 +744,13 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     // that starts again reads these two values before it trusts a pid.
     status.boot_id = Some(sys::boot_id());
     status.supervisor_start_token = sys::process_start_token(std::process::id() as i32);
-    job::write_status(&dir, &status).context("writing the job status")?;
+    // A first attempt tries one time: until this lands, no file may name this supervisor, and a
+    // coordinator that starts now would run the job a second time.
+    if status.attempts == 0 {
+        job::write_status(&dir, &status).context("writing the job status")?;
+    } else {
+        write_with_patience(id, &dir, &status).context("writing the job status")?;
+    }
 
     // A first attempt deletes the mark of a kill: no command can name its process yet. A later
     // attempt reads it instead, and never deletes it: a kill between two attempts writes it.
@@ -881,7 +998,7 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
             // text does not belong in `blocked_reason`.
             status.error = Some(message);
             status.blocked_reason = None;
-            job::write_status(&dir, &status)?;
+            write_with_patience(id, &dir, &status)?;
 
             crate::hook::fire(crate::hook::Origin::Supervisor, &dir, &status);
             return Ok(1);
@@ -939,7 +1056,18 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     status.supervisor_pid = Some(std::process::id() as i32);
     status.started_at = Some(sys::now_secs());
     status.attempts += 1;
-    job::write_status(&dir, &status)?;
+    let written = write_with_patience(id, &dir, &status);
+    // No record names a process that still runs here, so no command could stop it (#395).
+    let unrecorded = written.err().filter(|_| sys::job_pid_alive(pid)).map(|e| {
+        let ns = status.pid_ns.as_deref().zip(status.pid_ns_init_start);
+        stop_process_group(id, pid, status.pid_start_token, ns);
+        let why = format!(
+            "fairq could not write the record of the running job, so fairq stopped the job: \
+             {e:#}"
+        );
+        log(&format!("job {id}: {why}"));
+        why
+    });
 
     // The job and the timer race each other. This value records the winner.
     //
@@ -1103,6 +1231,10 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     let timed_out = outcome.load(std::sync::atomic::Ordering::SeqCst) == RACE_TIMER;
 
     status.state = classify(&spec, code, signal, timed_out, &dir);
+    if let Some(why) = &unrecorded {
+        status.state = stopped_for_its_record(code, &dir);
+        add_fault(&mut status.error, why.clone());
+    }
     // Keep an earlier message. Three messages reach this field before this
     // point: fairq could not read the configuration, the politeness values have a
     // fault, or the output of the job did not close. Each of those NAMES a
@@ -1164,7 +1296,7 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
         // JOIN, and do not replace. This field can already hold another fault
         // of this attempt, and the reader needs both.
         add_fault(&mut status.error, note);
-        job::write_status(&dir, &status)?;
+        write_with_patience(id, &dir, &status)?;
         // `oom` is a final state, so the stop hook must run. A hook fires one
         // time for each job that STOPS.
         crate::hook::fire(crate::hook::Origin::Supervisor, &dir, &status);
@@ -1185,7 +1317,8 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
     // `claimed()` on a coordinator that starts again, and a different job
     // would take the cores while this one continues. `failed` would do the
     // same, and a reader between two writes would see a job that had stopped.
-    let retrying = status.state == JobState::Failed && status.retries_left > 0;
+    let retrying =
+        status.state == JobState::Failed && status.retries_left > 0 && unrecorded.is_none();
     if retrying {
         status.retries_left -= 1;
         status.state = JobState::Running;
@@ -1196,7 +1329,7 @@ pub fn main(id: uuid::Uuid) -> Result<i32> {
         ));
         status.finished_at = None;
     }
-    job::write_status(&dir, &status)?;
+    write_with_patience(id, &dir, &status)?;
 
     if retrying {
         log(&format!(
@@ -1304,7 +1437,7 @@ fn stop_before_the_next_attempt(
     status.finished_at = Some(sys::now_secs());
     status.retries_left += 1;
     note_the_stop_after_the_attempt(&mut status);
-    job::write_status(dir, &status)?;
+    write_with_patience(id, dir, &status)?;
     log(&format!(
         "job {id}: a command stopped the job between two attempts; no new attempt starts"
     ));
@@ -1859,6 +1992,52 @@ fn usage_between(before: &Usage, after: &Usage) -> Usage {
 mod tests {
     use super::*;
     use crate::spec::JobSpec;
+
+    /// A job that fairq stopped for its record is `failed`, but never with the code 0 (#395). No
+    /// e2e row can choose the moment at which the job answers that stop.
+    #[test]
+    fn a_job_that_fairq_stopped_for_its_record_is_failed_unless_it_ended_with_0() {
+        let dir = job_dir("own-stop");
+        assert_eq!(stopped_for_its_record(Some(0), &dir), JobState::Completed);
+        assert_eq!(stopped_for_its_record(Some(3), &dir), JobState::Failed);
+        assert_eq!(stopped_for_its_record(None, &dir), JobState::Failed);
+        std::fs::write(dir.join("killed-by-user"), "").unwrap();
+        assert_eq!(stopped_for_its_record(None, &dir), JobState::Killed);
+        assert_eq!(stopped_for_its_record(Some(0), &dir), JobState::Completed);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The line of a write that waits lands one time, and names disk space only for a fault that
+    /// means it (#395). No e2e row can make the log refuse a line and take it later.
+    #[test]
+    fn the_line_of_a_write_that_waits_lands_one_time() {
+        let (mut writes, mut asks, mut lines) = (0, 0, Vec::new());
+        let done = try_until(
+            Duration::from_secs(30),
+            || {
+                writes += 1;
+                if writes < 4 {
+                    anyhow::bail!(std::io::Error::from_raw_os_error(libc::ENOSPC));
+                }
+                Ok(())
+            },
+            |fault| {
+                asks += 1;
+                if asks < 3 {
+                    return false;
+                }
+                let id = uuid::Uuid::nil();
+                lines.push(waiting_line(id, "result", RECORD_PATIENCE, fault));
+                true
+            },
+        );
+        assert!(done.is_ok(), "the fourth write works");
+        assert_eq!((writes, asks, lines.len()), (4, 3, 1), "{lines:?}");
+        assert!(lines[0].contains("is waiting for disk space;"), "{lines:?}");
+        let other = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EISDIR));
+        let line = waiting_line(uuid::Uuid::nil(), "record", RECORD_PATIENCE, &other);
+        assert!(line.contains("is waiting; fairq tries"), "{line}");
+    }
 
     #[test]
     fn a_legacy_requeue_clears_the_supervisor_on_disk() {

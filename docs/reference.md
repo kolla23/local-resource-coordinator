@@ -2027,10 +2027,20 @@ When fairq cannot write a part of the output, for example while the disk is
 full for a time, the job continues with its own exit code. Its record then says
 `logs_dropped.incomplete`. The field `error` names the log file and the write
 that failed only when the last attempt of the job met the fault. fairq writes
-that record when the job ends. When the disk is still full at that moment, the
-record cannot be written either: `fairq status` then gives the job as `failed`
-with the error `the supervisor stopped without a result`, and nothing names the
-output that is missing.
+that record when the job ends. When the record cannot be written at that moment,
+for example on a disk that is still full, fairq tries it again for 30 seconds.
+The time is for each write, and the process id of the job is one of them, so a
+job can keep its claim, and a wait can continue, for longer than 30 seconds.
+fairq tries to write one line to `supervisor.log` in the folder of the job. That
+line names the fault. A full disk can refuse it too, and there is then no line.
+
+After that time the exit code, the signal and the measured use are lost, and
+`fairq status` gives the job as `failed` with an error that starts with
+`the supervisor stopped without a result`. The state is `killed` when a
+`fairq kill` came before the job ended. It is `failed` when the kill came after
+that, or when the coordinator had to stop a job that lost its supervisor. A job
+whose process id cannot be written has no record for a kill to use, so fairq
+stops it.
 
 ### When a change to the limit takes effect
 

@@ -15,6 +15,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-23: the topic on output names the record of a job whose output fairq could not write (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: the topics on pause and abort name a pause that fairq could not save (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts (issue #336); the topic on abort says that a job that stopped before its signal is in no list (issue #323).
+// Modified by the local-resource-coordinator fork, 2026-12-28: the topic on output says how long fairq tries to write the record of a job, and what is lost after it (issues #395, #334).
 //! This module holds the text for the `fairq help <topic>` command.
 //!
 //! An agent reads this text to learn the tool. Each topic is thus short and
@@ -1792,9 +1793,16 @@ the output of the job to a file of your own.
 When fairq cannot write a part of the output, for example while the disk is full
 for a time, the job continues. Its record then says `incomplete` in the field
 `logs_dropped`, and `error` names the log file and the write that failed only
-when the last attempt of the job met the fault. When the disk is still full as
-the job ends, that record cannot be written either, and `fairq status` says
-`failed` with the error `the supervisor stopped without a result`.
+when the last attempt of the job met the fault. When that record cannot be
+written, fairq tries it again for 30 seconds. The time is for each write, so a
+job can keep its claim for longer. fairq tries to write one line with the fault
+to `supervisor.log` in the folder of the job; a full disk can refuse it too.
+
+After that time the exit code, the signal and the measured use are lost, and
+`fairq status` says `failed` with an error that starts with
+`the supervisor stopped without a result`. The state is `killed` when a
+`fairq kill` came before the job ended. It is `failed` when the kill came after
+that, or when the coordinator had to stop a job that lost its supervisor.
 
 The output of a job is a pipe
 -----------------------------
