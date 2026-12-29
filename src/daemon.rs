@@ -22,6 +22,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-23: a line of the log whose write fails is lost and ends nothing, and `say` writes a line to stderr the same way (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-24: a pause that cannot be saved is refused, and the answer to a resume says when it was not saved (issue #166).
 // Modified by the local-resource-coordinator fork, 2026-12-28: recovery gives killed to a job with no result that a kill stopped before its end (issue #334), and `try_log` says if its line landed (issue #395).
+// Modified by the local-resource-coordinator fork, 2026-12-29: the state holds the jobs whose record could not be written, so the log names each one once (issue #340).
 //! This module holds the coordinator.
 //!
 //! The coordinator keeps the queue, starts each job when the machine has
@@ -313,6 +314,9 @@ pub struct State {
     /// users again. The answer then names the same numbers that the scheduler
     /// used for its decision.
     pub peer_claims: crate::peers::Claims,
+    /// Each job whose record could not be written, with the state that did not land, once the
+    /// log says so (#340): the next pass tries the write again and says nothing.
+    pub unwritten: std::collections::BTreeSet<(uuid::Uuid, &'static str)>,
     pub stop: bool,
 }
 
@@ -774,6 +778,7 @@ impl State {
             last_start_at: None,
             head: None,
             peer_claims: crate::peers::Claims::default(),
+            unwritten: Default::default(),
             stop: false,
         }
     }
@@ -1243,6 +1248,7 @@ impl Coordinator {
                 last_start_at: None,
                 head: None,
                 peer_claims: crate::peers::Claims::default(),
+                unwritten: Default::default(),
                 stop: false,
             }),
             changed: Condvar::new(),

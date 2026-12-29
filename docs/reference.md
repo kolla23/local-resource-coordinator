@@ -21,6 +21,7 @@ description: Every command, option, claim word and configuration field.
 <!-- Modified by the local-resource-coordinator fork, 2026-12-26: what a refused fairq kill changes, and a kill of an attempt that just ended (issue #172). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-27: FAIRQ_SIGNAL is empty for a job that a kill stopped between two attempts, and fairq status says whose signal the record keeps (issue #336); fairq abort lists no job that stopped before its signal (issue #323). -->
 <!-- Modified by the local-resource-coordinator fork, 2026-12-28: how long fairq tries to write the record of a job, what is lost after it, and the state of a job that a kill or fairq itself stopped (issues #395, #334); the row for 98 names the one stop by fairq that gives it (issue #395). -->
+<!-- Modified by the local-resource-coordinator fork, 2026-12-29: a job whose expired or skipped record cannot be written stays queued, and what holds until the write works (issue #340). -->
 
 *[Home](index.md) · [Agents](agents.md) · [Reference](reference.md) · [Design](design.md) · [Security](security.md) · [Sandbox](sandbox.md)*
 
@@ -298,6 +299,15 @@ The wait for a job in `--needs` counts also, because the option answers one
 question: does this id give an answer inside this time? A clock that stopped for
 a dependency could not answer it. Give a stage of a pipeline a value that covers
 the whole pipeline, or give it no value.
+
+**fairq writes the record first.** While the record of a job that reached its
+limit cannot be written, for example on a full disk, the job stays `queued`.
+fairq tries the write again each time that it looks at the queue, and
+`run/daemon.log` in the state directory names the fault once, when that file can
+take the line. Until the write works, every command counts the job as a job that
+waits, so it keeps its `--dedupe-key` and the jobs that need it wait. When the
+machine gets room for it first, the job starts. A job that fairq skips stays
+`queued` in the same way. A job whose own folder was deleted ends with no record.
 
 There is no value by default, and the config file has none until you write one. A
 job that fairq discards is work that a person wanted, so fairq never chooses that for

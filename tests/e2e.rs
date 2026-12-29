@@ -93,6 +93,7 @@
 // Modified by the local-resource-coordinator fork, 2026-12-27: rows for a group that is gone before its members are listed, for a stage that ends before its signal, for unknown names beside a group, and for what the readers say of a stop between two attempts; the row of a zombie leader runs on macOS (issues #176, #323, #327, #336, #173).
 // Modified by the local-resource-coordinator fork, 2026-12-28: rows for a fairq that starts with SIGCHLD ignored: the results of its jobs and hooks, the answer of version --check, and what a job inherits (issue #180).
 // Modified by the local-resource-coordinator fork, 2026-12-28: rows for a supervisor whose record cannot be written: the result, the pid of the job, the first record, and the state after a kill (issues #395, #334).
+// Modified by the local-resource-coordinator fork, 2026-12-29: rows for an expiry and a skip whose record cannot be written, and for a waiting job whose folder is gone (issue #340).
 //! End-to-end tests for fairq.
 //!
 //! Each test makes its own config directory, state directory, runtime
@@ -12574,6 +12575,156 @@ fn a_job_that_ends_while_its_pid_cannot_be_written_keeps_its_result() {
     let record = h.record(&id);
     assert_eq!(record["exit_code"], 3, "{record}");
     assert_eq!(record["error"], serde_json::Value::Null, "{record}");
+}
+
+/// The harness of a row about a job that stops in the queue: one core, and the stop hook writes
+/// `state` when a job ends with it.
+fn a_queue_with_a_hook_for(tag: &str, state: &str) -> Harness {
+    let h = Harness::new(tag, ABORT_CONFIG);
+    let mark = h.root.join("hook.txt");
+    h.write_config(&format!(
+        "{ABORT_CONFIG}[hooks]\non_stop_states = [\"{state}\"]\n\
+         on_stop = [\"sh\", \"-c\", \"echo $FAIRQ_STATE >> {}\"]\n",
+        mark.display()
+    ));
+    h
+}
+
+/// How many lines of the coordinator's log say that the record of `id` cannot be written as
+/// `state` (#340).
+fn unwritten_lines(h: &Harness, id: &str, state: &str) -> usize {
+    let words = format!("job {id}: fairq cannot write its record as `{state}`");
+    h.log_lines(&words).len()
+}
+
+/// Starts a job that keeps the one core until the end of the row, and waits until it runs.
+fn hold_the_one_core(h: &Harness) {
+    let id = h.submit(&[
+        "submit", "--cpu", "1", "--mem", "64MB", "--", "sleep", "600",
+    ]);
+    h.until("the holder runs", Duration::from_secs(30), || {
+        h.has_started(&id)
+    });
+}
+
+/// An expiry whose record cannot be written is not said (#340): `fairq status`, `fairq list` and
+/// `fairq wait` give the job as `queued` until the record is on the disk, and no hook runs.
+#[test]
+fn an_expiry_that_cannot_be_written_leaves_the_job_queued() {
+    let h = a_queue_with_a_hook_for("expirelater", "expired");
+    hold_the_one_core(&h);
+    // A paused queue expires nothing, so the record is in the way before the limit can end.
+    h.ok(&["pause", "queue"]);
+    let size = ["--cpu", "1", "--mem", "64MB"];
+    let limit = ["submit", "--max-queue-time", "1s"];
+    let id = h.submit(&[&limit[..], &size[..], &["--", "true"]].concat());
+    let dir = h.job_dir(&id);
+    make_the_record_unwritable(&dir);
+    h.ok(&["resume", "queue", "--all"]);
+
+    h.until("the expiry is tried", Duration::from_secs(30), || {
+        unwritten_lines(&h, &id, "expired") > 0 || h.state_of(&id) != "queued"
+    });
+    assert_eq!(h.state_of(&id), "queued", "the disk says `queued`");
+    // A job submitted after that line gets its queue reason from a later pass.
+    let later = h.submit(&[&["submit"], &size[..], &["--", "true"]].concat());
+    h.until("a later pass ran", Duration::from_secs(30), || {
+        h.status_json(&later)["blocked_reason"].is_string()
+    });
+    let lines = unwritten_lines(&h, &id, "expired");
+    assert_eq!(lines, 1, "one line, not one per pass");
+    assert_eq!(h.state_of(&id), "queued");
+    let listed = h.list_json();
+    let row = listed.iter().find(|job| job["id"] == id.as_str()).unwrap();
+    assert_eq!(row["state"], "queued", "{row}");
+    assert_eq!(h.hook_lines(), Vec::<String>::new(), "no hook yet");
+    // The wait starts after the expiry was tried, and it still waits for the job.
+    let (mut wait, _said) = a_fairq_wait_that_says(&h, &["wait", &id]);
+
+    // Only the folder in the way goes: a rename of the old record could land after the new one.
+    std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+    let code = wait.wait().unwrap().code();
+    assert_eq!(code, Some(123), "the wait ends once the record is written");
+    assert_eq!(h.state_of(&id), "expired");
+    assert_eq!(h.record(&id)["state"], "expired", "the disk agrees");
+    h.until("the stop hook ran", Duration::from_secs(30), || {
+        !h.hook_lines().is_empty()
+    });
+    assert_eq!(h.hook_lines(), ["expired"]);
+}
+
+/// A skip whose record cannot be written is not said (#340): the job and the job that needs it
+/// stay `queued` until the record is on the disk, and then both are skipped.
+#[test]
+fn a_skip_that_cannot_be_written_leaves_the_job_queued() {
+    let h = a_queue_with_a_hook_for("skiplater", "skipped");
+    let end = h.root.join("end");
+    let script = format!(
+        "while [ ! -e {} ]; do sleep 0.05; done; exit 3",
+        end.display()
+    );
+    let size = ["--cpu", "1", "--mem", "64MB"];
+    let one = h.submit(&[&["submit"], &size[..], &["--", "sh", "-c", &script]].concat());
+    let two = h.submit(&[&["submit", "--needs", &one], &size[..], &["--", "true"]].concat());
+    let three = h.submit(&[&["submit", "--needs", &two], &size[..], &["--", "true"]].concat());
+    let dir = h.job_dir(&two);
+    make_the_record_unwritable(&dir);
+    std::fs::write(&end, "").unwrap();
+
+    h.until("the skip is tried", Duration::from_secs(30), || {
+        unwritten_lines(&h, &two, "skipped") > 0 || h.state_of(&two) != "queued"
+    });
+    assert_eq!(h.state_of(&two), "queued", "the disk says `queued`");
+    // A job with no needs ran to its end after that line: whole passes went on.
+    let free = h.submit(&[&["submit"], &size[..], &["--", "true"]].concat());
+    h.until("a later pass ran", Duration::from_secs(30), || {
+        h.state_of(&free) == "completed"
+    });
+    assert_eq!(h.state_of(&two), "queued");
+    assert_eq!(h.state_of(&three), "queued", "the job that needs it waits");
+    let lines = unwritten_lines(&h, &two, "skipped");
+    assert_eq!(lines, 1, "one line, not one per pass");
+    assert_eq!(h.hook_lines(), Vec::<String>::new(), "no hook yet");
+
+    std::fs::remove_dir_all(dir.join("status.json")).unwrap();
+    h.until("both are skipped", Duration::from_secs(30), || {
+        h.state_of(&two) == "skipped" && h.state_of(&three) == "skipped"
+    });
+    for id in [&two, &three] {
+        assert_eq!(h.record(id)["state"], "skipped", "the disk agrees");
+    }
+    h.until("the stop hooks ran", Duration::from_secs(30), || {
+        h.hook_lines().len() >= 2
+    });
+    assert_eq!(h.hook_lines(), ["skipped", "skipped"]);
+}
+
+/// A waiting job whose folder a person deleted still ends (#340): no record can ever say so, and
+/// a job that stays in the queue for ever blocks its waits and keeps the coordinator up.
+#[test]
+fn a_waiting_job_whose_folder_is_gone_still_ends() {
+    let h = Harness::new("foldergone", ABORT_CONFIG);
+    hold_the_one_core(&h);
+    h.ok(&["pause", "queue"]);
+    let size = ["--cpu", "1", "--mem", "64MB"];
+    let limit = ["submit", "--max-queue-time", "1s"];
+    let one = h.submit(&[&limit[..], &size[..], &["--", "true"]].concat());
+    let two = h.submit(&[&["submit", "--needs", &one], &size[..], &["--", "true"]].concat());
+    for id in [&one, &two] {
+        std::fs::remove_dir_all(h.job_dir(id)).unwrap();
+    }
+    h.ok(&["resume", "queue", "--all"]);
+
+    for (id, state, code) in [(&one, "expired", 123), (&two, "skipped", 126)] {
+        let wait = h.fairq_within(&["wait", id], Duration::from_secs(60));
+        assert_eq!(wait.status.code(), Some(code), "{state}: {wait:?}");
+        assert_eq!(h.state_of(id), state);
+        let line = format!("job {id}: its folder is gone, so fairq ends it as `{state}`");
+        assert_eq!(h.log_lines(&line).len(), 1, "{state}: one line");
+        let tries = unwritten_lines(&h, id, state);
+        assert_eq!(tries, 0, "{state}: fairq does not try again");
+        assert!(!h.job_dir(id).exists(), "{state}: fairq makes no folder");
+    }
 }
 
 /// The sentence of a cancel whose record did not reach the disk (#315, #322).
